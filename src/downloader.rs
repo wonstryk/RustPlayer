@@ -1,0 +1,366 @@
+//! Downloads YouTube (and YouTube Music) tracks and imports local audio files.
+//!
+//! Downloads are delegated to yt-dlp (the maintained tool for this job) and
+//! ffmpeg (used by yt-dlp for merging, and by us to pull out the audio).
+//! Each download runs on its own thread and reports progress over a channel.
+
+use crate::library::{local_id, media_dir, now_secs, Track, TrackSettings};
+use anyhow::{anyhow, bail, Context, Result};
+use rodio::{Decoder, Source};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::thread;
+
+pub enum Event {
+    Progress {
+        job: u64,
+        percent: Option<f32>,
+        text: String,
+    },
+    Finished {
+        job: u64,
+        track: Track,
+    },
+    Failed {
+        job: u64,
+        message: String,
+    },
+}
+
+type Report<'a> = &'a (dyn Fn(Option<f32>, String) + Sync);
+
+/// Starts a download in the background.
+pub fn spawn(job: u64, url: String, audio_only: bool, tx: Sender<Event>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let report = |percent: Option<f32>, text: String| {
+            let _ = tx.send(Event::Progress { job, percent, text });
+            ctx.request_repaint();
+        };
+        let event = match run(&url, audio_only, &report) {
+            Ok(track) => Event::Finished { job, track },
+            Err(err) => Event::Failed {
+                job,
+                message: format!("{err:#}"),
+            },
+        };
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    });
+}
+
+fn run(url: &str, audio_only: bool, report: Report) -> Result<Track> {
+    report(None, "Reading video details".into());
+    let info = fetch_info(url)?;
+
+    let id = info["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Could not find a video id in the response"))?;
+    let id = sanitize(id);
+    let title = info["title"].as_str().unwrap_or("Untitled").to_string();
+    let artist = info["channel"]
+        .as_str()
+        .or_else(|| info["uploader"].as_str())
+        .unwrap_or("Unknown artist")
+        .to_string();
+    let duration = info["duration"].as_f64().unwrap_or(0.0);
+
+    let dir = media_dir().join(&id);
+    fs::create_dir_all(&dir).context("creating media folder")?;
+
+    let template = dir.join("media.%(ext)s");
+    let mut args: Vec<String> = vec![
+        "--no-playlist".into(),
+        "--newline".into(),
+        "--no-warnings".into(),
+        "--no-colors".into(),
+        "--write-thumbnail".into(),
+        "--convert-thumbnails".into(),
+        "jpg".into(),
+        "-o".into(),
+        template.to_string_lossy().into_owned(),
+    ];
+    if audio_only {
+        args.extend(["-f", "ba/b", "-x", "--audio-format", "m4a"].map(String::from));
+    } else {
+        // 720p keeps files small and playback light; audio is merged in.
+        args.extend(
+            [
+                "-f",
+                "bv*[height<=720]+ba/b[height<=720]/b",
+                "--merge-output-format",
+                "mp4",
+            ]
+            .map(String::from),
+        );
+    }
+    args.push(url.to_string());
+
+    download(&args, report)?;
+
+    let (audio, video) = if audio_only {
+        let audio = find_media(&dir, &["m4a", "mp3", "opus", "ogg", "webm", "aac", "wav", "flac"])
+            .ok_or_else(|| anyhow!("The download finished but no audio file was produced"))?;
+        (audio, None)
+    } else {
+        let video = find_media(&dir, &["mp4", "mkv", "webm"])
+            .ok_or_else(|| anyhow!("The download finished but no video file was produced"))?;
+        report(None, "Extracting audio".into());
+        let audio = dir.join("audio.m4a");
+        extract_audio(&video, &audio)?;
+        (audio, Some(video))
+    };
+
+    let cover = find_media(&dir, &["jpg", "jpeg", "png", "webp"]);
+
+    Ok(Track {
+        id,
+        title,
+        artist,
+        duration_secs: duration,
+        audio,
+        video,
+        cover,
+        source: url.to_string(),
+        added_at: now_secs(),
+        settings: TrackSettings::default(),
+    })
+}
+
+/// Reads metadata without downloading anything.
+fn fetch_info(url: &str) -> Result<Value> {
+    let output = crate::tools::command("yt-dlp")
+        .args(["--no-playlist", "--no-warnings", "--dump-single-json", url])
+        .output()
+        .map_err(spawn_error)?;
+    ensure_success(&output, "Could not read this link")?;
+    serde_json::from_slice(&output.stdout).context("unexpected response from yt-dlp")
+}
+
+/// Runs yt-dlp, streaming its progress lines to `report`.
+fn download(args: &[String], report: Report) -> Result<()> {
+    let mut child = crate::tools::command("yt-dlp")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+
+    let stdout = child.stdout.take().context("no stdout from yt-dlp")?;
+    let stderr = child.stderr.take().context("no stderr from yt-dlp")?;
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    thread::scope(|scope| {
+        scope.spawn(|| pump(stderr, report, &errors));
+        pump(stdout, report, &errors);
+    });
+
+    let status = child.wait()?;
+    if !status.success() {
+        let last = errors
+            .lock()
+            .ok()
+            .and_then(|e| e.last().cloned())
+            .unwrap_or_else(|| "yt-dlp exited with an error".into());
+        bail!("{}", last.trim_start_matches("ERROR: "));
+    }
+    Ok(())
+}
+
+fn pump(reader: impl Read, report: Report, errors: &Mutex<Vec<String>>) {
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("ERROR:") {
+            if let Ok(mut list) = errors.lock() {
+                list.push(line.to_string());
+            }
+            continue;
+        }
+        if let Some(percent) = parse_percent(line) {
+            report(Some(percent), "Downloading".into());
+        } else if let Some(text) = stage_text(line) {
+            report(None, text.into());
+        }
+    }
+}
+
+/// Parses lines such as `[download]  45.3% of 10.00MiB at 1.2MiB/s ETA 00:05`.
+fn parse_percent(line: &str) -> Option<f32> {
+    if !line.starts_with("[download]") {
+        return None;
+    }
+    line.split_whitespace()
+        .find(|tok| tok.ends_with('%'))
+        .and_then(|tok| tok.trim_end_matches('%').parse::<f32>().ok())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+fn stage_text(line: &str) -> Option<&'static str> {
+    if line.starts_with("[Merger]") {
+        Some("Merging audio and video")
+    } else if line.starts_with("[ExtractAudio]") {
+        Some("Converting audio")
+    } else if line.starts_with("[ThumbnailsConvertor]") || line.starts_with("[EmbedThumbnail]") {
+        Some("Preparing cover art")
+    } else if line.starts_with("[youtube") {
+        Some("Contacting YouTube")
+    } else {
+        None
+    }
+}
+
+/// Copies the audio track out of a downloaded video, without re-encoding
+/// when the stream is already AAC.
+fn extract_audio(video: &Path, audio: &Path) -> Result<()> {
+    let copy = crate::tools::command("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(video)
+        .args(["-vn", "-c:a", "copy"])
+        .arg(audio)
+        .status()
+        .map_err(spawn_error)?;
+    if copy.success() && audio.exists() {
+        return Ok(());
+    }
+    let encode = crate::tools::command("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(video)
+        .args(["-vn", "-c:a", "aac", "-b:a", "256k"])
+        .arg(audio)
+        .status()
+        .map_err(spawn_error)?;
+    if encode.success() && audio.exists() {
+        Ok(())
+    } else {
+        bail!("ffmpeg could not extract the audio track")
+    }
+}
+
+/// Finds `media.<ext>` in a folder for the first matching extension.
+fn find_media(dir: &Path, exts: &[&str]) -> Option<PathBuf> {
+    exts.iter().find_map(|ext| {
+        let candidate = dir.join(format!("media.{ext}"));
+        candidate.exists().then_some(candidate)
+    })
+}
+
+/// Imports a local audio file in place (nothing is copied).
+pub fn import_local(path: &Path) -> Result<Track> {
+    let file = File::open(path).context("opening file")?;
+    let decoder = Decoder::new(BufReader::new(file))
+        .map_err(|e| anyhow!("not a playable audio file ({e})"))?;
+    let duration = decoder.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let title = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Untitled".into());
+    Ok(Track {
+        id: local_id(path),
+        title,
+        artist: "Local file".into(),
+        duration_secs: duration,
+        audio: path.to_path_buf(),
+        video: None,
+        cover: None,
+        source: "local".into(),
+        added_at: now_secs(),
+        settings: TrackSettings::default(),
+    })
+}
+
+/// Makes a value safe to use as a folder name.
+fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn spawn_error(err: std::io::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        anyhow!(
+            "yt-dlp or ffmpeg was not found. Install yt-dlp (https://github.com/yt-dlp/yt-dlp) \
+             and ffmpeg, and make sure both are on your PATH"
+        )
+    } else {
+        anyhow!("could not start a helper program: {err}")
+    }
+}
+
+fn ensure_success(output: &Output, context: &str) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr
+        .lines()
+        .rev()
+        .find(|l| l.contains("ERROR:"))
+        .unwrap_or("unknown error")
+        .trim_start_matches("ERROR: ");
+    bail!("{context}: {reason}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yt_dlp_progress_lines() {
+        let line = "[download]  45.3% of 10.00MiB at 1.2MiB/s ETA 00:05";
+        assert_eq!(parse_percent(line), Some(45.3));
+        assert_eq!(parse_percent("[download] 100% of 3.00MiB"), Some(100.0));
+        assert_eq!(parse_percent("[Merger] Merging formats"), None);
+        assert_eq!(parse_percent("random text 50%"), None);
+    }
+
+    #[test]
+    fn maps_stage_lines() {
+        assert_eq!(stage_text("[Merger] Merging formats into x.mp4"), Some("Merging audio and video"));
+        assert_eq!(stage_text("[ExtractAudio] Destination: x.m4a"), Some("Converting audio"));
+        assert_eq!(stage_text("[info] something"), None);
+    }
+
+    #[test]
+    fn sanitizes_ids_for_folder_names() {
+        assert_eq!(sanitize("abc-_123"), "abc-_123");
+        assert_eq!(sanitize("../evil id"), "___evil_id");
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    /// Generates real AAC (m4a) and MP3 files with ffmpeg and imports them.
+    #[test]
+    fn imports_generated_audio_with_duration() {
+        let dir = std::env::temp_dir().join("rustplayer-import-test");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, codec) in [("tone.m4a", "aac"), ("tone.mp3", "libmp3lame")] {
+            let path = dir.join(name);
+            let status = crate::tools::command("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", codec])
+                .arg(&path)
+                .status();
+            let Ok(status) = status else {
+                eprintln!("ffmpeg not available; skipping");
+                return;
+            };
+            assert!(status.success());
+            let track = import_local(&path).expect("should decode");
+            assert_eq!(track.title, "tone");
+            assert!((track.duration_secs - 3.0).abs() < 0.2, "duration {}", track.duration_secs);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
