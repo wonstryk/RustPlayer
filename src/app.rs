@@ -6,6 +6,7 @@
 
 use crate::audio::Engine;
 use crate::downloader::{self, Event as DlEvent};
+use crate::history::{self, HistoryItem, RawEntry};
 use crate::library::{self, Library, RepeatMode, Track};
 use crate::theme::{self, Palette, ThemeKind};
 use crate::video::{self, VideoDecoder};
@@ -21,9 +22,17 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use chrono::Utc;
 
 const SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const ROW_H: f32 = 64.0;
+const MAX_PARALLEL: usize = 2;
+const RANGES: [(&str, Option<i64>); 4] = [
+    ("Last 30 days", Some(30)),
+    ("Last 6 months", Some(182)),
+    ("Last year", Some(365)),
+    ("All time", None),
+];
 const DANGER: Color32 = Color32::from_rgb(0xE5, 0x6B, 0x6F);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,10 +67,20 @@ impl SortMode {
 struct Download {
     job: u64,
     url: String,
+    label: String,
+    audio_only: bool,
+    started: bool,
     percent: Option<f32>,
     status: String,
     error: Option<String>,
     done: bool,
+}
+
+struct ImportState {
+    entries: Vec<RawEntry>,
+    days_index: usize,
+    music_only: bool,
+    audio_only: bool,
 }
 
 struct Toast {
@@ -106,6 +125,8 @@ pub struct App {
     favorites_only: bool,
     url_input: String,
     downloads: Vec<Download>,
+    running: usize,
+    import: Option<ImportState>,
     next_job: u64,
     dl_tx: Sender<DlEvent>,
     dl_rx: Receiver<DlEvent>,
@@ -143,6 +164,8 @@ impl App {
             favorites_only: false,
             url_input: String::new(),
             downloads: Vec::new(),
+            running: 0,
+            import: None,
             next_job: 1,
             dl_tx,
             dl_rx,
@@ -243,12 +266,25 @@ impl App {
         self.save_resume();
         let Some(i) = self.lib.find(id) else { return false };
         let track = self.lib.tracks[i].clone();
-        if let Err(err) = self.engine.load(
+        let mut result = self.engine.load(
             &track.audio,
             track.settings.resume_secs,
             track.settings.speed,
             track.settings.volume,
-        ) {
+        );
+        // Older downloads may have a broken audio file. Rebuild it from the video once.
+        if let (Err(_), Some(video)) = (&result, track.video.as_ref()) {
+            self.toast(format!("Repairing audio for \"{}\"...", track.title), false);
+            if downloader::repair_audio(video, &track.audio).is_ok() {
+                result = self.engine.load(
+                    &track.audio,
+                    track.settings.resume_secs,
+                    track.settings.speed,
+                    track.settings.volume,
+                );
+            }
+        }
+        if let Err(err) = result {
             self.toast(format!("Could not play \"{}\": {err}", track.title), true);
             return false;
         }
@@ -505,7 +541,7 @@ impl App {
         }
     }
 
-    fn start_download(&mut self, ctx: &egui::Context, url: String) {
+    fn start_download(&mut self, url: String) {
         let url = url.trim().to_string();
         if url.is_empty() {
             return;
@@ -518,20 +554,58 @@ impl App {
         self.next_job += 1;
         self.downloads.push(Download {
             job,
-            url: url.clone(),
+            label: url.clone(),
+            url,
+            audio_only: self.lib.prefs.audio_only_downloads,
+            started: false,
             percent: None,
             status: "Queued".into(),
             error: None,
             done: false,
         });
-        downloader::spawn(
-            job,
-            url,
-            self.lib.prefs.audio_only_downloads,
-            self.dl_tx.clone(),
-            ctx.clone(),
-        );
         self.url_input.clear();
+    }
+
+    /// Adds many videos to the download queue, skipping any already queued.
+    fn enqueue(&mut self, items: Vec<(String, String)>, audio_only: bool) {
+        let mut added = 0usize;
+        for (id, title) in items {
+            let url = format!("https://www.youtube.com/watch?v={id}");
+            if self.downloads.iter().any(|d| d.url == url && !d.done && d.error.is_none()) {
+                continue;
+            }
+            let job = self.next_job;
+            self.next_job += 1;
+            self.downloads.push(Download {
+                job,
+                url,
+                label: title,
+                audio_only,
+                started: false,
+                percent: None,
+                status: "Queued".into(),
+                error: None,
+                done: false,
+            });
+            added += 1;
+        }
+        self.toast(format!("Queued {added} download(s)"), false);
+    }
+
+    /// Starts queued downloads, keeping at most MAX_PARALLEL running at once.
+    fn pump_queue(&mut self, ctx: &egui::Context) {
+        for d in self.downloads.iter_mut() {
+            if self.running >= MAX_PARALLEL {
+                break;
+            }
+            if d.started || d.done || d.error.is_some() {
+                continue;
+            }
+            d.started = true;
+            d.status = "Starting".into();
+            self.running += 1;
+            downloader::spawn(d.job, d.url.clone(), d.audio_only, self.dl_tx.clone(), ctx.clone());
+        }
     }
 
     fn drain_downloads(&mut self) {
@@ -546,6 +620,7 @@ impl App {
                     }
                 }
                 DlEvent::Finished { job, track } => {
+                    self.running = self.running.saturating_sub(1);
                     let title = track.title.clone();
                     self.lib.upsert(track);
                     self.dirty = true;
@@ -557,6 +632,7 @@ impl App {
                     self.toast(format!("Added \"{title}\""), false);
                 }
                 DlEvent::Failed { job, message } => {
+                    self.running = self.running.saturating_sub(1);
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.job == job) {
                         d.error = Some(message.clone());
                     }
@@ -579,6 +655,13 @@ impl App {
         }
         let mut added = 0usize;
         for path in paths {
+            let is_json = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            if is_json {
+                self.open_history(&path);
+                continue;
+            }
             match downloader::import_local(&path) {
                 Ok(track) => {
                     self.lib.upsert(track);
@@ -590,6 +673,99 @@ impl App {
         if added > 0 {
             self.dirty = true;
             self.toast(format!("Imported {added} file(s)"), false);
+        }
+    }
+
+    fn open_history(&mut self, path: &std::path::Path) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) => {
+                self.toast(format!("Could not read {}: {err}", path.display()), true);
+                return;
+            }
+        };
+        match history::parse(&text) {
+            Ok(entries) if !entries.is_empty() => {
+                self.import = Some(ImportState {
+                    entries,
+                    days_index: 2,
+                    music_only: true,
+                    audio_only: true,
+                });
+            }
+            Ok(_) => self.toast("That history file has no entries.".into(), true),
+            Err(_) => self.toast(
+                "That file is not a YouTube watch history export (watch-history.json).".into(),
+                true,
+            ),
+        }
+    }
+
+    /// The history import window: pick a range, then queue the songs.
+    fn show_import(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.import.take() else { return };
+        let days = RANGES[state.days_index].1;
+        let items: Vec<HistoryItem> = history::select(&state.entries, days, state.music_only, Utc::now());
+        let fresh: Vec<(String, String)> = items
+            .iter()
+            .filter(|i| self.lib.find(&i.video_id).is_none())
+            .map(|i| {
+                let title = if i.artist.is_empty() {
+                    i.title.clone()
+                } else {
+                    format!("{} - {}", i.artist, i.title)
+                };
+                (i.video_id.clone(), title)
+            })
+            .collect();
+
+        let mut keep_open = true;
+        let mut queue_now = false;
+        let _ = egui::Window::new("Import YouTube history")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Found {} videos in this range. {} are not in your library yet.",
+                    items.len(),
+                    fresh.len()
+                ));
+                ui.add_space(6.0);
+                egui::ComboBox::from_id_salt("history-range")
+                    .selected_text(RANGES[state.days_index].0)
+                    .show_ui(ui, |ui| {
+                        for (i, (name, _)) in RANGES.iter().enumerate() {
+                            ui.selectable_value(&mut state.days_index, i, *name);
+                        }
+                    });
+                ui.checkbox(&mut state.music_only, "Only YouTube Music videos");
+                ui.checkbox(&mut state.audio_only, "Audio only (recommended, much smaller)");
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Two downloads run at a time. Large imports can take hours.")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = format!("Download {} songs", fresh.len());
+                    if ui.add_enabled(!fresh.is_empty(), Button::new(label)).clicked() {
+                        queue_now = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if queue_now {
+            let audio_only = state.audio_only;
+            self.enqueue(fresh, audio_only);
+            keep_open = false;
+        }
+        if keep_open {
+            self.import = Some(state);
         }
     }
 
@@ -613,7 +789,7 @@ impl App {
         }
     }
 
-    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+    fn apply(&mut self, action: Action) {
         match action {
             Action::Play(id) => {
                 self.context = self.visible_ids();
@@ -666,7 +842,7 @@ impl App {
             }
             Action::Download => {
                 let url = self.url_input.clone();
-                self.start_download(ctx, url);
+                self.start_download(url);
             }
             Action::ClearFinished => self.downloads.retain(|d| !d.done && d.error.is_none()),
             Action::SetTheme(theme) => {
@@ -912,7 +1088,8 @@ impl App {
                             ui.label(RichText::new("No downloads yet.").color(pal.muted));
                         }
                         for d in &self.downloads {
-                            ui.label(RichText::new(short(&d.url, 42)).small().color(pal.muted));
+                            let shown = if d.label.is_empty() { &d.url } else { &d.label };
+                            ui.label(RichText::new(short(shown, 42)).small().color(pal.muted));
                             if let Some(err) = &d.error {
                                 ui.label(RichText::new(err.as_str()).color(DANGER));
                             } else if d.done {
@@ -1175,6 +1352,7 @@ impl eframe::App for App {
         let pal = theme_kind.palette();
 
         self.drain_downloads();
+        self.pump_queue(ctx);
         self.handle_dropped_files(ctx);
         self.playback_tick();
         self.sync_video();
@@ -1190,9 +1368,10 @@ impl eframe::App for App {
         self.bottom_bar(root, &mut actions, pal);
         self.central_panel(root, &visible, &mut actions, pal);
         self.show_toasts(ctx, pal);
+        self.show_import(ctx);
 
         for action in actions {
-            self.apply(ctx, action);
+            self.apply(action);
         }
         self.persist(false);
         self.schedule_repaint(ctx);

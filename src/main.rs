@@ -5,6 +5,7 @@
 mod app;
 mod audio;
 mod downloader;
+mod history;
 mod library;
 mod theme;
 mod tools;
