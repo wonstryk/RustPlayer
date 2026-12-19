@@ -637,13 +637,9 @@ impl App {
         }
         let settings = &mut self.lib.tracks[i].settings;
         settings.video = !settings.video;
-        let on = settings.video;
         self.dirty = true;
         if self.current.as_deref() == Some(id) {
             self.reload_current();
-            if !on {
-                self.video_tex = None;
-            }
         }
     }
 
@@ -1171,19 +1167,21 @@ impl App {
             .order(Order::Foreground)
             .show(ctx, |ui| {
                 for t in &self.toasts {
+                    let age = t.at.elapsed().as_secs_f32();
+                    let alpha = (age / 0.25).min(1.0) * ((5.0 - age) / 0.6).clamp(0.0, 1.0);
                     let fill = if t.error { DANGER } else { pal.surface_hi };
                     let fg = if t.error { Color32::WHITE } else { pal.text };
                     egui::Frame::default()
-                        .fill(fill)
+                        .fill(fill.gamma_multiply(alpha))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&t.text).color(fg));
+                            ui.label(RichText::new(&t.text).color(fg.gamma_multiply(alpha)));
                         });
                     ui.add_space(6.0);
                 }
             });
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(33));
     }
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
@@ -1252,7 +1250,9 @@ fn short(text: &str, max: usize) -> String {
 
 impl App {
     fn top_bar(&mut self, root: &mut egui::Ui, actions: &mut Vec<Action>, pal: Palette) {
-        egui::Panel::top("top").show(root, |ui| {
+        egui::Panel::top("top")
+            .frame(egui::Frame::default().fill(pal.panel).inner_margin(Margin::symmetric(16, 8)))
+            .show(root, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Rust Player").size(20.0).strong().color(pal.accent));
@@ -1338,89 +1338,99 @@ impl App {
         egui::Panel::left("left")
             .exact_size(300.0 * open)
             .resizable(false)
+            .frame(egui::Frame::default().fill(pal.panel).inner_margin(Margin::same(12)))
             .show(root, |ui| {
-                ui.set_min_width(300.0);
-                ui.add_space(8.0);
-                ui.label(RichText::new("Add music").size(18.0).strong());
-                ui.label(RichText::new("Paste a YouTube or YouTube Music link.").color(pal.muted));
-                ui.add_space(4.0);
-                let input = ui.add(
-                    TextEdit::singleline(&mut self.url_input)
-                        .hint_text("https://music.youtube.com/watch?v=...")
-                        .desired_width(f32::INFINITY),
-                );
-                let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if ui
-                    .checkbox(&mut self.lib.prefs.audio_only_downloads, "Audio only (smaller files)")
-                    .changed()
-                {
-                    self.dirty = true;
-                }
-                ui.add_space(6.0);
-                let download = ui.add_sized(
-                    [ui.available_width(), 34.0],
-                    Button::new(RichText::new("Download").strong().color(pal.accent_text))
-                        .fill(pal.accent),
-                );
-                if download.clicked() || enter_pressed {
-                    actions.push(Action::Download);
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Video downloads keep the picture and cover art. Drop audio files onto the window to import them.")
-                        .small()
-                        .color(pal.muted),
-                );
-                ui.separator();
-                ui.label(RichText::new("Playlists").strong().size(16.0));
-                ui.horizontal(|ui| {
-                    let box_ = ui.add(
-                        TextEdit::singleline(&mut self.new_playlist)
-                            .hint_text("New playlist")
-                            .desired_width(170.0),
+                ui.set_min_width(276.0);
+                card(ui, pal, |ui| {
+                    ui.label(RichText::new("Add music").size(18.0).strong().color(pal.text));
+                    ui.label(RichText::new("Paste a YouTube or YouTube Music link.").small().color(pal.muted));
+                    ui.add_space(6.0);
+                    let input = ui.add(
+                        TextEdit::singleline(&mut self.url_input)
+                            .hint_text("https://music.youtube.com/watch?v=...")
+                            .desired_width(f32::INFINITY),
                     );
-                    let enter = box_.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if ui.button("Create").clicked() || enter {
-                        let name = self.new_playlist.trim().to_string();
-                        if !name.is_empty() {
-                            actions.push(Action::CreatePlaylist(name));
-                            self.new_playlist.clear();
-                        }
+                    let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui
+                        .checkbox(&mut self.lib.prefs.audio_only_downloads, "Audio only (smaller files)")
+                        .changed()
+                    {
+                        self.dirty = true;
                     }
+                    ui.add_space(6.0);
+                    let download = ui.add_sized(
+                        [ui.available_width(), 36.0],
+                        Button::new(RichText::new("Download").strong().color(pal.accent_text))
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(10)),
+                    );
+                    if download.clicked() || enter_pressed {
+                        actions.push(Action::Download);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Video keeps the picture and cover art. Drop audio files onto the window to import them.")
+                            .small()
+                            .color(pal.muted),
+                    );
                 });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Downloads").strong().size(16.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Clear finished").clicked() {
-                            actions.push(Action::ClearFinished);
-                        }
-                    });
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("downloads")
-                    .max_height(ui.available_height() - 84.0)
-                    .show(ui, |ui| {
-                        if self.downloads.is_empty() {
-                            ui.label(RichText::new("No downloads yet.").color(pal.muted));
-                        }
-                        for d in &self.downloads {
-                            let shown = if d.label.is_empty() { &d.url } else { &d.label };
-                            ui.label(RichText::new(short(shown, 42)).small().color(pal.muted));
-                            if let Some(err) = &d.error {
-                                ui.label(RichText::new(err.as_str()).color(DANGER));
-                            } else if d.done {
-                                ui.label(RichText::new("Added to library").color(pal.accent));
-                            } else {
-                                ui.add(
-                                    egui::ProgressBar::new(d.percent.unwrap_or(0.0) / 100.0)
-                                        .text(d.status.as_str())
-                                        .animate(d.percent.is_none()),
-                                );
+
+                ui.add_space(10.0);
+                card(ui, pal, |ui| {
+                    ui.label(RichText::new("Playlists").strong().size(16.0).color(pal.text));
+                    ui.horizontal(|ui| {
+                        let box_ = ui.add(
+                            TextEdit::singleline(&mut self.new_playlist)
+                                .hint_text("New playlist")
+                                .desired_width(170.0),
+                        );
+                        let enter = box_.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Create").clicked() || enter {
+                            let name = self.new_playlist.trim().to_string();
+                            if !name.is_empty() {
+                                actions.push(Action::CreatePlaylist(name));
+                                self.new_playlist.clear();
                             }
-                            ui.add_space(6.0);
                         }
                     });
+                });
+
+                ui.add_space(10.0);
+                card(ui, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Downloads").strong().size(16.0).color(pal.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Clear finished").clicked() {
+                                actions.push(Action::ClearFinished);
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("downloads")
+                        .max_height((ui.available_height() - 40.0).max(60.0))
+                        .show(ui, |ui| {
+                            if self.downloads.is_empty() {
+                                ui.label(RichText::new("No downloads yet.").color(pal.muted));
+                            }
+                            for d in &self.downloads {
+                                let shown = if d.label.is_empty() { &d.url } else { &d.label };
+                                ui.label(RichText::new(short(shown, 42)).small().color(pal.muted));
+                                if let Some(err) = &d.error {
+                                    ui.label(RichText::new(err.as_str()).color(DANGER));
+                                } else if d.done {
+                                    ui.label(RichText::new("Added to library").color(pal.accent));
+                                } else {
+                                    ui.add(
+                                        egui::ProgressBar::new(d.percent.unwrap_or(0.0) / 100.0)
+                                            .text(d.status.as_str())
+                                            .animate(d.percent.is_none()),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                            }
+                        });
+                });
+
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     if ui.small_button("Export library backup").clicked() {
                         actions.push(Action::ExportBackup);
@@ -1472,7 +1482,9 @@ impl App {
             fmt_time(duration)
         };
 
-        egui::Panel::bottom("player").show(root, |ui| {
+        egui::Panel::bottom("player")
+            .frame(egui::Frame::default().fill(pal.panel).inner_margin(Margin::symmetric(18, 10)))
+            .show(root, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
@@ -1605,22 +1617,37 @@ impl App {
                 });
             });
 
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(fmt_time(position)).monospace().color(pal.muted));
-                let width = (ui.available_width() - 64.0).max(120.0);
-                ui.spacing_mut().slider_width = width;
-                let mut pos = position;
-                let max = duration.max(1.0);
-                let resp = ui.add_enabled(
-                    has_track && duration > 0.0,
-                    egui::Slider::new(&mut pos, 0.0..=max).show_value(false),
+                let width = (ui.available_width() - 70.0).max(120.0);
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 18.0), Sense::click_and_drag());
+                let live = has_track && duration > 0.0;
+                let hot = ui.ctx().animate_bool_with_time(
+                    resp.id.with("hot"),
+                    resp.hovered() || resp.dragged(),
+                    0.12,
                 );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    actions.push(Action::SeekTo(pos));
-                    self.seek_preview = None;
-                } else if resp.dragged() {
-                    self.seek_preview = Some(pos);
+                let frac = if live { (position / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0 + 3.0 * hot));
+                let filled = Rect::from_min_max(
+                    bar.min,
+                    pos2(bar.left() + bar.width() * frac, bar.bottom()),
+                );
+                let painter = ui.painter();
+                painter.rect_filled(bar, CornerRadius::same(3), pal.surface_hi);
+                painter.rect_filled(filled, CornerRadius::same(3), pal.accent);
+                painter.circle_filled(pos2(filled.right(), bar.center().y), 3.0 + 3.0 * hot, pal.accent);
+                if live && (resp.clicked() || resp.dragged()) {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let f = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+                        self.seek_preview = Some(f * duration);
+                    }
+                }
+                if live && (resp.drag_stopped() || resp.clicked()) {
+                    if let Some(to) = self.seek_preview.take() {
+                        actions.push(Action::SeekTo(to));
+                    }
                 }
                 let time = ui.add(
                     Label::new(RichText::new(time_text).monospace().color(pal.muted)).sense(Sense::click()),
@@ -1629,24 +1656,52 @@ impl App {
                     actions.push(Action::ToggleRemaining);
                 }
             });
-            ui.add_space(6.0);
         });
     }
 
-    fn central_panel(&self, root: &mut egui::Ui, visible: &[usize], actions: &mut Vec<Action>, pal: Palette) {
+    fn central_panel(&self, root: &mut egui::Ui, visible: &[usize], actions: &mut Vec<Action>, pal: Palette, video_t: f32) {
         egui::CentralPanel::default().show(root, |ui| {
-            if self.video_wanted() {
+            if video_t > 0.001 {
                 if let Some(tex) = &self.video_tex {
-                    let avail = ui.available_width();
-                    let w = (avail.min(480.0 * 16.0 / 9.0 * 0.9)).min(avail);
-                    let h = w * 9.0 / 16.0;
+                    let size = tex.resolution_vec2();
+                    let aspect = size.x / size.y.max(1.0);
+                    let pad = 10.0;
+                    let avail = ui.available_width() - 2.0 * pad - 8.0;
+                    let max_h = (ui.available_height() * 0.62).max(140.0);
+                    let mut w = avail.min(960.0);
+                    let mut h = w / aspect;
+                    if h > max_h {
+                        h = max_h;
+                        w = h * aspect;
+                    }
+                    ui.add_space(14.0 * video_t);
                     ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), vec2(w, h)))
-                                .corner_radius(CornerRadius::same(14)),
+                        // Reserve the card's full height and reveal it from the centre while it opens.
+                        let full = vec2(w + 2.0 * pad, h + 2.0 * pad);
+                        let (outer, _) = ui.allocate_exact_size(vec2(full.x, full.y * video_t), Sense::hover());
+                        let painter = ui.painter().with_clip_rect(outer);
+                        let card = Rect::from_center_size(outer.center(), full);
+                        painter.rect_filled(
+                            card.translate(vec2(0.0, 8.0)).expand(3.0),
+                            CornerRadius::same(22),
+                            Color32::BLACK.gamma_multiply(0.38 * video_t),
+                        );
+                        painter.rect_filled(card, CornerRadius::same(18), pal.panel);
+                        painter.rect_stroke(
+                            card,
+                            CornerRadius::same(18),
+                            Stroke::new(1.0, pal.surface_hi),
+                            StrokeKind::Inside,
+                        );
+                        let picture = Rect::from_center_size(card.center(), vec2(w, h));
+                        painter.image(
+                            tex.id(),
+                            picture,
+                            full_uv(),
+                            Color32::WHITE.gamma_multiply(video_t),
                         );
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(18.0 * video_t);
                 }
             }
 
@@ -1839,12 +1894,13 @@ impl eframe::App for App {
             self.info = None;
         }
         let open = ctx.animate_bool_with_time(uid("sidebar"), self.sidebar_open, 0.22);
+        let video_t = ctx.animate_bool_with_time(uid("video-open"), self.video_wanted(), 0.28);
         self.top_bar(root, &mut actions, pal);
         if open > 0.01 {
             self.left_panel(root, &mut actions, pal, open);
         }
         self.bottom_bar(root, &mut actions, pal);
-        self.central_panel(root, &visible, &mut actions, pal);
+        self.central_panel(root, &visible, &mut actions, pal, video_t);
         self.show_toasts(ctx, pal);
         self.show_import(ctx);
         self.show_info(ctx);
@@ -1964,6 +2020,18 @@ fn pill(painter: &egui::Painter, right: f32, cy: f32, text: &str, fill: Color32,
     rect.left() - 6.0
 }
 
+/// A rounded surface that groups related controls in a panel.
+fn card(ui: &mut egui::Ui, pal: Palette, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(pal.surface)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
 #[allow(deprecated)]
 fn uid(name: &'static str) -> Id {
     Id::new(name)
@@ -2005,12 +2073,19 @@ fn draw_row(
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.14);
     let painter = ui.painter().clone();
 
-    let fill = if is_current {
-        pal.accent.gamma_multiply(0.22)
-    } else {
-        pal.surface_hi.gamma_multiply(hover)
-    };
-    painter.rect_filled(rect.shrink2(vec2(2.0, 3.0)), CornerRadius::same(12), fill);
+    let cur = ui.ctx().animate_bool_with_time(resp.id.with("cur"), is_current, 0.2);
+    painter.rect_filled(
+        rect.shrink2(vec2(2.0, 3.0)),
+        CornerRadius::same(12),
+        pal.surface_hi.gamma_multiply(hover),
+    );
+    if cur > 0.0 {
+        painter.rect_filled(
+            rect.shrink2(vec2(2.0, 3.0)),
+            CornerRadius::same(12),
+            pal.accent.gamma_multiply(0.22 * cur),
+        );
+    }
 
     let cover_rect = Rect::from_min_size(rect.min + vec2(12.0, (ROW_H - 44.0) / 2.0), Vec2::splat(44.0));
     match cover {
@@ -2020,10 +2095,11 @@ fn draw_row(
         None => draw_placeholder(&painter, cover_rect, track),
     }
     if is_current && is_playing {
+        let pulse = 0.75 + 0.25 * (ui.ctx().input(|i| i.time) * 4.0).sin() as f32;
         painter.rect_filled(
             Rect::from_min_size(rect.min + vec2(3.0, 16.0), vec2(4.0, ROW_H - 32.0)),
             CornerRadius::same(2),
-            pal.accent,
+            pal.accent.gamma_multiply(pulse),
         );
     }
 
