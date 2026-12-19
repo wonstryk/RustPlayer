@@ -22,6 +22,10 @@ pub struct TrackSettings {
     pub favorite: bool,
     pub resume_secs: f64,
     pub plays: u32,
+    /// Star rating, 0 (unrated) to 5.
+    pub rating: u8,
+    /// Unix seconds of the last time the track was played.
+    pub last_played: u64,
 }
 
 impl Default for TrackSettings {
@@ -33,6 +37,8 @@ impl Default for TrackSettings {
             favorite: false,
             resume_secs: 0.0,
             plays: 0,
+            rating: 0,
+            last_played: 0,
         }
     }
 }
@@ -90,12 +96,16 @@ pub struct Prefs {
     pub repeat: RepeatMode,
     pub sort: crate::app::SortMode,
     pub audio_only_downloads: bool,
+    pub muted: bool,
+    pub grid: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             theme: crate::theme::ThemeKind::Midnight,
+            muted: false,
+            grid: false,
             last_track: None,
             shuffle: false,
             repeat: RepeatMode::All,
@@ -105,11 +115,20 @@ impl Default for Prefs {
     }
 }
 
+/// A user-made list of tracks, referenced by track id.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Playlist {
+    pub name: String,
+    pub ids: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 #[serde(default)]
 pub struct Library {
     pub tracks: Vec<Track>,
     pub prefs: Prefs,
+    pub playlists: Vec<Playlist>,
 }
 
 impl Library {

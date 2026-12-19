@@ -1,4 +1,4 @@
-//! Selectable colour themes applied to egui's visuals.
+//! Twenty colour themes, applied to egui's visuals.
 
 use egui::{Color32, CornerRadius, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
@@ -11,16 +11,44 @@ pub enum ThemeKind {
     Dracula,
     Sunset,
     Mint,
+    SolarizedDark,
+    SolarizedLight,
+    GruvboxDark,
+    GruvboxLight,
+    TokyoNight,
+    CatppuccinMocha,
+    CatppuccinLatte,
+    RosePine,
+    Everforest,
+    OneDark,
+    Monokai,
+    AyuDark,
+    Synthwave,
+    Paper,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 6] = [
+    pub const ALL: [ThemeKind; 20] = [
         ThemeKind::Midnight,
         ThemeKind::Daylight,
         ThemeKind::Nord,
         ThemeKind::Dracula,
         ThemeKind::Sunset,
         ThemeKind::Mint,
+        ThemeKind::SolarizedDark,
+        ThemeKind::SolarizedLight,
+        ThemeKind::GruvboxDark,
+        ThemeKind::GruvboxLight,
+        ThemeKind::TokyoNight,
+        ThemeKind::CatppuccinMocha,
+        ThemeKind::CatppuccinLatte,
+        ThemeKind::RosePine,
+        ThemeKind::Everforest,
+        ThemeKind::OneDark,
+        ThemeKind::Monokai,
+        ThemeKind::AyuDark,
+        ThemeKind::Synthwave,
+        ThemeKind::Paper,
     ];
 
     pub fn name(self) -> &'static str {
@@ -31,77 +59,57 @@ impl ThemeKind {
             ThemeKind::Dracula => "Dracula",
             ThemeKind::Sunset => "Sunset",
             ThemeKind::Mint => "Mint",
+            ThemeKind::SolarizedDark => "Solarized Dark",
+            ThemeKind::SolarizedLight => "Solarized Light",
+            ThemeKind::GruvboxDark => "Gruvbox Dark",
+            ThemeKind::GruvboxLight => "Gruvbox Light",
+            ThemeKind::TokyoNight => "Tokyo Night",
+            ThemeKind::CatppuccinMocha => "Catppuccin Mocha",
+            ThemeKind::CatppuccinLatte => "Catppuccin Latte",
+            ThemeKind::RosePine => "Rose Pine",
+            ThemeKind::Everforest => "Everforest",
+            ThemeKind::OneDark => "One Dark",
+            ThemeKind::Monokai => "Monokai",
+            ThemeKind::AyuDark => "Ayu Dark",
+            ThemeKind::Synthwave => "Synthwave",
+            ThemeKind::Paper => "Paper",
         }
     }
 
     pub fn palette(self) -> Palette {
-        match self {
-            ThemeKind::Midnight => Palette {
-                dark: true,
-                bg: rgb(0x0F1115),
-                panel: rgb(0x14171D),
-                surface: rgb(0x1C2028),
-                surface_hi: rgb(0x262B35),
-                text: rgb(0xE6E8EE),
-                muted: rgb(0x8A92A3),
-                accent: rgb(0x7C5CFF),
-                accent_text: rgb(0xFFFFFF),
-            },
-            ThemeKind::Daylight => Palette {
-                dark: false,
-                bg: rgb(0xF5F6FA),
-                panel: rgb(0xFFFFFF),
-                surface: rgb(0xEEF0F5),
-                surface_hi: rgb(0xE2E6EE),
-                text: rgb(0x1B1E26),
-                muted: rgb(0x6B7280),
-                accent: rgb(0x3B6FF5),
-                accent_text: rgb(0xFFFFFF),
-            },
-            ThemeKind::Nord => Palette {
-                dark: true,
-                bg: rgb(0x2E3440),
-                panel: rgb(0x3B4252),
-                surface: rgb(0x434C5E),
-                surface_hi: rgb(0x4C566A),
-                text: rgb(0xECEFF4),
-                muted: rgb(0x9AA5B8),
-                accent: rgb(0x88C0D0),
-                accent_text: rgb(0x2E3440),
-            },
-            ThemeKind::Dracula => Palette {
-                dark: true,
-                bg: rgb(0x21222C),
-                panel: rgb(0x282A36),
-                surface: rgb(0x343746),
-                surface_hi: rgb(0x44475A),
-                text: rgb(0xF8F8F2),
-                muted: rgb(0x9EA3B8),
-                accent: rgb(0xBD93F9),
-                accent_text: rgb(0x21222C),
-            },
-            ThemeKind::Sunset => Palette {
-                dark: true,
-                bg: rgb(0x1A1220),
-                panel: rgb(0x221829),
-                surface: rgb(0x2E2135),
-                surface_hi: rgb(0x3D2D47),
-                text: rgb(0xFBEFE6),
-                muted: rgb(0xB8A3B5),
-                accent: rgb(0xFF7A59),
-                accent_text: rgb(0x1A1220),
-            },
-            ThemeKind::Mint => Palette {
-                dark: false,
-                bg: rgb(0xEEF7F3),
-                panel: rgb(0xFFFFFF),
-                surface: rgb(0xE3F1EB),
-                surface_hi: rgb(0xD3E8DD),
-                text: rgb(0x17302A),
-                muted: rgb(0x5C7A70),
-                accent: rgb(0x17A37A),
-                accent_text: rgb(0xFFFFFF),
-            },
+        // dark, background, panel, surface, surface_hi, text, muted, accent, accent_text
+        let (dark, bg, panel, surface, hi, text, muted, accent, on_accent) = match self {
+            ThemeKind::Midnight => (true, 0x0F1115, 0x14171D, 0x1C2028, 0x262B35, 0xE6E8EE, 0x8A92A3, 0x7C5CFF, 0xFFFFFF),
+            ThemeKind::Daylight => (false, 0xF5F6FA, 0xFFFFFF, 0xEEF0F5, 0xE2E6EE, 0x1B1E26, 0x6B7280, 0x3B6FF5, 0xFFFFFF),
+            ThemeKind::Nord => (true, 0x2E3440, 0x3B4252, 0x434C5E, 0x4C566A, 0xECEFF4, 0x9AA5B8, 0x88C0D0, 0x2E3440),
+            ThemeKind::Dracula => (true, 0x21222C, 0x282A36, 0x343746, 0x44475A, 0xF8F8F2, 0x9EA3B8, 0xBD93F9, 0x21222C),
+            ThemeKind::Sunset => (true, 0x1A1220, 0x221829, 0x2E2135, 0x3D2D47, 0xFBEFE6, 0xB8A3B5, 0xFF7A59, 0x1A1220),
+            ThemeKind::Mint => (false, 0xEEF7F3, 0xFFFFFF, 0xE3F1EB, 0xD3E8DD, 0x17302A, 0x5C7A70, 0x17A37A, 0xFFFFFF),
+            ThemeKind::SolarizedDark => (true, 0x002B36, 0x073642, 0x0D4350, 0x1F5561, 0xEEE8D5, 0x93A1A1, 0x268BD2, 0xFDF6E3),
+            ThemeKind::SolarizedLight => (false, 0xFDF6E3, 0xEEE8D5, 0xE6DEC6, 0xD8CFB2, 0x073642, 0x657B83, 0x268BD2, 0xFDF6E3),
+            ThemeKind::GruvboxDark => (true, 0x282828, 0x32302F, 0x3C3836, 0x504945, 0xEBDBB2, 0xA89984, 0xFE8019, 0x282828),
+            ThemeKind::GruvboxLight => (false, 0xFBF1C7, 0xF2E5BC, 0xEBDBB2, 0xD5C4A1, 0x3C3836, 0x7C6F64, 0xD65D0E, 0xFBF1C7),
+            ThemeKind::TokyoNight => (true, 0x1A1B26, 0x16161E, 0x24283B, 0x2F3549, 0xC0CAF5, 0x565F89, 0x7AA2F7, 0x1A1B26),
+            ThemeKind::CatppuccinMocha => (true, 0x1E1E2E, 0x181825, 0x313244, 0x45475A, 0xCDD6F4, 0x9399B2, 0xCBA6F7, 0x1E1E2E),
+            ThemeKind::CatppuccinLatte => (false, 0xEFF1F5, 0xE6E9EF, 0xDCE0E8, 0xCCD0DA, 0x4C4F69, 0x6C6F85, 0x8839EF, 0xFFFFFF),
+            ThemeKind::RosePine => (true, 0x191724, 0x1F1D2E, 0x26233A, 0x403D52, 0xE0DEF4, 0x908CAA, 0xC4A7E7, 0x191724),
+            ThemeKind::Everforest => (true, 0x2D353B, 0x343F44, 0x3D484D, 0x475258, 0xD3C6AA, 0x9DA9A0, 0xA7C080, 0x2D353B),
+            ThemeKind::OneDark => (true, 0x282C34, 0x21252B, 0x2C313C, 0x3E4451, 0xABB2BF, 0x7F848E, 0x61AFEF, 0x282C34),
+            ThemeKind::Monokai => (true, 0x272822, 0x1E1F1C, 0x3E3D32, 0x49483E, 0xF8F8F2, 0x90908A, 0xA6E22E, 0x272822),
+            ThemeKind::AyuDark => (true, 0x0B0E14, 0x0F131A, 0x151A23, 0x1F2733, 0xBFBDB6, 0x6C7380, 0xFFB454, 0x0B0E14),
+            ThemeKind::Synthwave => (true, 0x1B1033, 0x221542, 0x2D1D52, 0x3D2870, 0xF4E9FF, 0xB9A3D9, 0xFF2E97, 0x1B1033),
+            ThemeKind::Paper => (false, 0xF4F1EA, 0xFBF9F4, 0xECE7DA, 0xDFD8C6, 0x2B2A26, 0x7A766B, 0xB5562B, 0xFFFFFF),
+        };
+        Palette {
+            dark,
+            bg: rgb(bg),
+            panel: rgb(panel),
+            surface: rgb(surface),
+            surface_hi: rgb(hi),
+            text: rgb(text),
+            muted: rgb(muted),
+            accent: rgb(accent),
+            accent_text: rgb(on_accent),
         }
     }
 }
@@ -172,5 +180,30 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
         s.spacing.item_spacing = egui::vec2(10.0, 8.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
         s.spacing.slider_width = 140.0;
+        s.animation_time = 0.18;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_twenty_distinct_themes() {
+        assert_eq!(ThemeKind::ALL.len(), 20);
+        let names: std::collections::HashSet<_> = ThemeKind::ALL.iter().map(|t| t.name()).collect();
+        assert_eq!(names.len(), 20);
+    }
+
+    #[test]
+    fn accent_contrasts_with_background() {
+        for t in ThemeKind::ALL {
+            let p = t.palette();
+            let diff = |a: Color32, b: Color32| {
+                (a.r() as i32 - b.r() as i32).abs() + (a.g() as i32 - b.g() as i32).abs() + (a.b() as i32 - b.b() as i32).abs()
+            };
+            assert!(diff(p.text, p.bg) > 150, "{} text too close to background", t.name());
+            assert!(diff(p.accent, p.surface) > 60, "{} accent too close to surface", t.name());
+        }
+    }
 }

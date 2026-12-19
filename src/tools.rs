@@ -3,7 +3,7 @@
 //! A copy of `yt-dlp.exe` / `ffmpeg.exe` placed next to the player is used in
 //! preference to one on the PATH, so the whole player can travel as a folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -64,4 +64,23 @@ fn is_writable(dir: &std::path::Path) -> bool {
     let ok = std::fs::write(&probe, b"ok").is_ok();
     let _ = std::fs::remove_file(&probe);
     ok
+}
+
+/// Opens a URL or folder with the system's default handler.
+pub fn open_external(target: &str) -> std::io::Result<()> {
+    let mut cmd = if cfg!(windows) { command("explorer") } else { command("xdg-open") };
+    cmd.arg(target);
+    cmd.spawn().map(|_| ())
+}
+
+/// Opens the folder containing `file`, with the file selected where the OS allows it.
+pub fn reveal(file: &Path) -> std::io::Result<()> {
+    if cfg!(windows) {
+        let mut cmd = command("explorer");
+        cmd.arg(format!("/select,{}", file.display()));
+        cmd.spawn().map(|_| ())
+    } else {
+        let dir = file.parent().unwrap_or(file);
+        open_external(&dir.to_string_lossy())
+    }
 }

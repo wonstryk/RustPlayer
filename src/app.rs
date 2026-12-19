@@ -7,12 +7,13 @@
 use crate::audio::Engine;
 use crate::downloader::{self, Event as DlEvent};
 use crate::history::{self, HistoryItem, RawEntry};
-use crate::library::{self, Library, RepeatMode, Track};
+use crate::library::{self, Library, Playlist, RepeatMode, Track};
+use crate::tools;
 use crate::theme::{self, Palette, ThemeKind};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontId, Id, Key, Label,
     Layout, Margin, Order, Rect, RichText, Sense, Shape, Stroke, TextEdit, TextureHandle,
-    TextureOptions, UiBuilder, Vec2,
+    TextureOptions, UiBuilder, Vec2, StrokeKind, Window,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -41,15 +42,17 @@ pub enum SortMode {
     Artist,
     MostPlayed,
     Longest,
+    Rating,
 }
 
 impl SortMode {
-    pub const ALL: [SortMode; 5] = [
+    pub const ALL: [SortMode; 6] = [
         SortMode::Recent,
         SortMode::Title,
         SortMode::Artist,
         SortMode::MostPlayed,
         SortMode::Longest,
+        SortMode::Rating,
     ];
 
     fn label(self) -> &'static str {
@@ -59,9 +62,54 @@ impl SortMode {
             SortMode::Artist => "Artist",
             SortMode::MostPlayed => "Most played",
             SortMode::Longest => "Longest",
+            SortMode::Rating => "Top rated",
         }
     }
 }
+
+/// Which tracks the library list shows.
+#[derive(Clone, PartialEq, Debug)]
+pub enum View {
+    All,
+    Favorites,
+    Recent,
+    Top,
+    Playlist(String),
+}
+
+impl View {
+    fn label(&self) -> String {
+        match self {
+            View::All => "All tracks".into(),
+            View::Favorites => "Favorites".into(),
+            View::Recent => "Recently played".into(),
+            View::Top => "Top 50 most played".into(),
+            View::Playlist(name) => format!("Playlist: {name}"),
+        }
+    }
+}
+
+const CARD_W: f32 = 150.0;
+const CARD_H: f32 = CARD_W + 60.0;
+
+const SHORTCUTS: [(&str, &str); 16] = [
+    ("Space", "Play or pause"),
+    ("Left / Right", "Seek 5 seconds"),
+    ("Up / Down", "Volume"),
+    ("N / P", "Next or previous track"),
+    ("S", "Shuffle"),
+    ("R", "Repeat mode"),
+    ("V", "Video on or off (current track)"),
+    ("F", "Favorite (current track)"),
+    ("M", "Mute"),
+    ("L", "Loop: set A, set B, clear"),
+    ("G", "Grid or list view"),
+    ("B", "Show or hide the side panel"),
+    ("T", "Total time or time left"),
+    ("Ctrl+F", "Search"),
+    ("H", "This list"),
+    ("Esc", "Close windows"),
+];
 
 struct Download {
     job: u64,
@@ -108,6 +156,21 @@ enum Action {
     ClearFinished,
     SetTheme(ThemeKind),
     SetSort(SortMode),
+    ToggleMute,
+    CycleLoop,
+    ToggleRemaining,
+    ToggleGrid,
+    ToggleSidebar,
+    ToggleHelp,
+    PlayNext(String),
+    SetRating(String, u8),
+    CreatePlaylist(String),
+    AddToPlaylist(String, String),
+    RemoveFromPlaylist(String, String),
+    ShowInfo(String),
+    OpenSource(String),
+    Reveal(PathBuf),
+    ExportBackup,
 }
 
 pub struct App {
@@ -119,7 +182,17 @@ pub struct App {
     context: Vec<String>,
     shuffle_played: HashSet<String>,
     search: String,
-    favorites_only: bool,
+    view: View,
+    new_playlist: String,
+    queue: Vec<String>,
+    loop_a: Option<f64>,
+    loop_b: Option<f64>,
+    sleep_at: Option<Instant>,
+    sleep_minutes: u32,
+    info: Option<String>,
+    help_open: bool,
+    show_remaining: bool,
+    sidebar_open: bool,
     url_input: String,
     downloads: Vec<Download>,
     running: usize,
@@ -156,7 +229,17 @@ impl App {
             context: Vec::new(),
             shuffle_played: HashSet::new(),
             search: String::new(),
-            favorites_only: false,
+            view: View::All,
+            new_playlist: String::new(),
+            queue: Vec::new(),
+            loop_a: None,
+            loop_b: None,
+            sleep_at: None,
+            sleep_minutes: 0,
+            info: None,
+            help_open: false,
+            show_remaining: false,
+            sidebar_open: true,
             url_input: String::new(),
             downloads: Vec::new(),
             running: 0,
@@ -206,23 +289,93 @@ impl App {
         x
     }
 
+    /// The volume the engine should use: silent while muted.
+    fn audible(&self, volume: f32) -> f32 {
+        if self.lib.prefs.muted { 0.0 } else { volume }
+    }
+
+    /// Cycles A, then B, then clear, for an A-B loop.
+    fn cycle_loop(&mut self) {
+        if self.current.is_none() {
+            self.toast("Start a track to loop part of it".into(), false);
+            return;
+        }
+        let pos = self.engine.position();
+        match (self.loop_a, self.loop_b) {
+            (None, _) => {
+                self.loop_a = Some(pos);
+                self.loop_b = None;
+            }
+            (Some(a), None) => {
+                if pos > a + 0.5 {
+                    self.loop_b = Some(pos);
+                } else {
+                    self.toast("Move past point A, then set B".into(), false);
+                }
+            }
+            (Some(_), Some(_)) => {
+                self.loop_a = None;
+                self.loop_b = None;
+            }
+        }
+    }
+
+    fn export_backup(&mut self) {
+        let path = library::data_dir().join(format!("backup-{}.json", library::now_secs()));
+        let result = serde_json::to_string_pretty(&self.lib)
+            .map_err(|e| e.to_string())
+            .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => self.toast(format!("Backup saved to {}", path.display()), false),
+            Err(err) => self.toast(format!("Backup failed: {err}"), true),
+        }
+    }
+
     fn current_index(&self) -> Option<usize> {
         self.current.as_ref().and_then(|id| self.lib.find(id))
     }
 
-    /// Indices of the tracks that pass the search and filter, in sort order.
+    /// Indices of the tracks that pass the view and search, in display order.
     fn visible_indices(&self) -> Vec<usize> {
         let query = self.search.trim().to_lowercase();
         let tracks = &self.lib.tracks;
+        let playlist_ids: Option<&Vec<String>> = match &self.view {
+            View::Playlist(name) => self.lib.playlists.iter().find(|p| &p.name == name).map(|p| &p.ids),
+            _ => None,
+        };
         let mut out: Vec<usize> = (0..tracks.len())
             .filter(|&i| {
                 let t = &tracks[i];
-                (!self.favorites_only || t.settings.favorite)
+                let in_view = match &self.view {
+                    View::All | View::Top => true,
+                    View::Favorites => t.settings.favorite,
+                    View::Recent => t.settings.last_played > 0,
+                    View::Playlist(_) => playlist_ids.is_some_and(|ids| ids.contains(&t.id)),
+                };
+                in_view
                     && (query.is_empty()
                         || t.title.to_lowercase().contains(&query)
                         || t.artist.to_lowercase().contains(&query))
             })
             .collect();
+
+        if let Some(ids) = playlist_ids {
+            out.sort_by_key(|&i| ids.iter().position(|x| x == &tracks[i].id).unwrap_or(usize::MAX));
+            return out;
+        }
+        match self.view {
+            View::Recent => {
+                out.sort_by(|&a, &b| tracks[b].settings.last_played.cmp(&tracks[a].settings.last_played));
+                out.truncate(25);
+                return out;
+            }
+            View::Top => {
+                out.sort_by(|&a, &b| tracks[b].settings.plays.cmp(&tracks[a].settings.plays));
+                out.truncate(50);
+                return out;
+            }
+            _ => {}
+        }
 
         match self.lib.prefs.sort {
             SortMode::Recent => out.sort_by(|&a, &b| tracks[b].added_at.cmp(&tracks[a].added_at)),
@@ -245,6 +398,13 @@ impl App {
                     .partial_cmp(&tracks[a].duration_secs)
                     .unwrap_or(std::cmp::Ordering::Equal)
             }),
+            SortMode::Rating => out.sort_by(|&a, &b| {
+                tracks[b]
+                    .settings
+                    .rating
+                    .cmp(&tracks[a].settings.rating)
+                    .then_with(|| tracks[a].title.to_lowercase().cmp(&tracks[b].title.to_lowercase()))
+            }),
         }
         out
     }
@@ -262,12 +422,13 @@ impl App {
         let Some(i) = self.lib.find(id) else { return false };
         let track = self.lib.tracks[i].clone();
         let want_video = track.settings.video && track.video.is_some();
-        let media = track.video.clone().unwrap_or_else(|| track.audio.clone());
+        let media = media_for(&track, want_video);
+        let volume = self.audible(track.settings.volume);
         let result = self.engine.load(
             &media,
             track.settings.resume_secs,
             track.settings.speed,
-            track.settings.volume,
+            volume,
             want_video,
         );
         if let Err(err) = result {
@@ -277,9 +438,12 @@ impl App {
         self.current = Some(id.to_string());
         self.video_tex = None;
         self.seek_preview = None;
+        self.loop_a = None;
+        self.loop_b = None;
         if autoplay {
             self.engine.play();
             self.lib.tracks[i].settings.plays += 1;
+            self.lib.tracks[i].settings.last_played = library::now_secs();
         }
         self.lib.prefs.last_track = Some(id.to_string());
         self.dirty = true;
@@ -314,6 +478,13 @@ impl App {
     /// Moves to the next or previous track in the play context.
     /// `user` is true for the Next/Prev buttons, false for automatic advance.
     fn step(&mut self, forward: bool, user: bool) {
+        if forward && !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            if self.lib.find(&next).is_some() {
+                self.load_track(&next, true);
+                return;
+            }
+        }
         if self.context.is_empty() {
             self.context = self.visible_ids();
         }
@@ -416,12 +587,25 @@ impl App {
     }
 
     fn playback_tick(&mut self) {
+        if let Some(at) = self.sleep_at {
+            if Instant::now() >= at {
+                self.sleep_at = None;
+                self.sleep_minutes = 0;
+                self.engine.pause();
+                self.toast("Sleep timer paused playback".into(), false);
+            }
+        }
         if !self.engine.is_playing() {
             return;
         }
         if self.engine.is_finished() {
             self.on_track_end();
             return;
+        }
+        if let (Some(a), Some(b)) = (self.loop_a, self.loop_b) {
+            if b > a && self.engine.position() >= b {
+                let _ = self.engine.seek(a);
+            }
         }
         if self.last_resume_mark.elapsed() >= Duration::from_secs(5) {
             self.last_resume_mark = Instant::now();
@@ -434,7 +618,8 @@ impl App {
         let volume = volume.clamp(0.0, 1.0);
         self.lib.tracks[i].settings.volume = volume;
         self.dirty = true;
-        self.engine.set_volume(volume);
+        let audible = self.audible(volume);
+        self.engine.set_volume(audible);
     }
 
     fn set_speed(&mut self, speed: f32) {
@@ -455,10 +640,30 @@ impl App {
         let on = settings.video;
         self.dirty = true;
         if self.current.as_deref() == Some(id) {
-            self.engine.set_video(on);
+            self.reload_current();
             if !on {
                 self.video_tex = None;
             }
+        }
+    }
+
+    /// Reloads the current track at the playback position, using the audio or video file
+    /// depending on the video setting. Keeps the play or pause state.
+    fn reload_current(&mut self) {
+        let Some(i) = self.current_index() else { return };
+        let track = self.lib.tracks[i].clone();
+        let was_playing = self.engine.is_playing();
+        let pos = self.engine.position();
+        let want_video = track.settings.video && track.video.is_some();
+        let media = media_for(&track, want_video);
+        let volume = self.audible(track.settings.volume);
+        match self.engine.load(&media, pos, track.settings.speed, volume, want_video) {
+            Ok(()) => {
+                if was_playing {
+                    self.engine.play();
+                }
+            }
+            Err(err) => self.toast(format!("Could not switch: {err}"), true),
         }
     }
 
@@ -470,6 +675,13 @@ impl App {
         }
         self.lib.remove(id);
         self.covers.remove(id);
+        for p in &mut self.lib.playlists {
+            p.ids.retain(|x| x != id);
+        }
+        self.queue.retain(|x| x != id);
+        if self.info.as_deref() == Some(id) {
+            self.info = None;
+        }
         self.context.retain(|c| c != id);
         self.dirty = true;
         self.toast("Removed from library".into(), false);
@@ -808,6 +1020,69 @@ impl App {
                 self.lib.prefs.sort = sort;
                 self.dirty = true;
             }
+            Action::ToggleMute => {
+                self.lib.prefs.muted = !self.lib.prefs.muted;
+                let v = self.current_index().map(|i| self.lib.tracks[i].settings.volume).unwrap_or(1.0);
+                let audible = self.audible(v);
+                self.engine.set_volume(audible);
+                self.dirty = true;
+            }
+            Action::CycleLoop => self.cycle_loop(),
+            Action::ToggleRemaining => self.show_remaining = !self.show_remaining,
+            Action::ToggleGrid => {
+                self.lib.prefs.grid = !self.lib.prefs.grid;
+                self.dirty = true;
+            }
+            Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Action::ToggleHelp => self.help_open = !self.help_open,
+            Action::PlayNext(id) => {
+                if self.lib.find(&id).is_some() {
+                    self.queue.retain(|x| x != &id);
+                    self.queue.push(id);
+                    self.toast("Added to play next".into(), false);
+                }
+            }
+            Action::SetRating(id, rating) => {
+                if let Some(i) = self.lib.find(&id) {
+                    self.lib.tracks[i].settings.rating = rating;
+                    self.dirty = true;
+                }
+            }
+            Action::CreatePlaylist(name) => {
+                if self.lib.playlists.iter().any(|p| p.name == name) {
+                    self.toast("A playlist with that name already exists".into(), true);
+                } else {
+                    self.lib.playlists.push(Playlist { name: name.clone(), ids: Vec::new() });
+                    self.view = View::Playlist(name);
+                    self.dirty = true;
+                }
+            }
+            Action::AddToPlaylist(name, id) => {
+                if let Some(p) = self.lib.playlists.iter_mut().find(|p| p.name == name) {
+                    if !p.ids.contains(&id) {
+                        p.ids.push(id);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Action::RemoveFromPlaylist(name, id) => {
+                if let Some(p) = self.lib.playlists.iter_mut().find(|p| p.name == name) {
+                    p.ids.retain(|x| x != &id);
+                    self.dirty = true;
+                }
+            }
+            Action::ShowInfo(id) => self.info = Some(id),
+            Action::OpenSource(url) => {
+                if let Err(err) = tools::open_external(&url) {
+                    self.toast(format!("Could not open the link: {err}"), true);
+                }
+            }
+            Action::Reveal(path) => {
+                if let Err(err) = tools::reveal(&path) {
+                    self.toast(format!("Could not open the folder: {err}"), true);
+                }
+            }
+            Action::ExportBackup => self.export_backup(),
         }
     }
 
@@ -821,6 +1096,24 @@ impl App {
         ctx.input(|i| {
             if i.key_pressed(Key::Space) {
                 actions.push(Action::TogglePlay);
+            }
+            if i.key_pressed(Key::M) {
+                actions.push(Action::ToggleMute);
+            }
+            if i.key_pressed(Key::L) {
+                actions.push(Action::CycleLoop);
+            }
+            if i.key_pressed(Key::G) {
+                actions.push(Action::ToggleGrid);
+            }
+            if i.key_pressed(Key::B) {
+                actions.push(Action::ToggleSidebar);
+            }
+            if i.key_pressed(Key::T) {
+                actions.push(Action::ToggleRemaining);
+            }
+            if i.key_pressed(Key::H) {
+                actions.push(Action::ToggleHelp);
             }
             if i.key_pressed(Key::ArrowRight) {
                 actions.push(Action::SeekBy(5.0));
@@ -850,7 +1143,7 @@ impl App {
                 if i.key_pressed(Key::V) {
                     actions.push(Action::ToggleVideoOf(id.clone()));
                 }
-                if i.key_pressed(Key::F) {
+                if i.key_pressed(Key::F) && !i.modifiers.command {
                     actions.push(Action::ToggleFavorite(id));
                 }
             }
@@ -894,6 +1187,9 @@ impl App {
     }
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.sleep_at.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.video_wanted() {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.engine.is_playing() {
@@ -908,6 +1204,14 @@ impl Drop for App {
     fn drop(&mut self) {
         self.save_resume();
         self.persist(true);
+    }
+}
+
+/// The file to play: the small audio file, unless the picture is wanted and a video exists.
+fn media_for(track: &Track, want_video: bool) -> PathBuf {
+    match (&track.video, want_video) {
+        (Some(video), true) => video.clone(),
+        _ => track.audio.clone(),
     }
 }
 
@@ -955,12 +1259,28 @@ impl App {
                 ui.add_space(14.0);
                 ui.add(
                     TextEdit::singleline(&mut self.search)
-                        .hint_text("Search title or artist")
-                        .desired_width(240.0),
+                        .id(search_id())
+                        .hint_text("Search (Ctrl+F)")
+                        .desired_width(200.0),
                 );
-                if ui.selectable_label(self.favorites_only, "Favorites only").clicked() {
-                    self.favorites_only = !self.favorites_only;
+                let mut view = self.view.clone();
+                egui::ComboBox::from_id_salt("view")
+                    .selected_text(view.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut view, View::All, View::All.label());
+                        ui.selectable_value(&mut view, View::Favorites, View::Favorites.label());
+                        ui.selectable_value(&mut view, View::Recent, View::Recent.label());
+                        ui.selectable_value(&mut view, View::Top, View::Top.label());
+                        for p in &self.lib.playlists {
+                            let option = View::Playlist(p.name.clone());
+                            let text = option.label();
+                            ui.selectable_value(&mut view, option, text);
+                        }
+                    });
+                if view != self.view {
+                    self.view = view;
                 }
+
                 let mut sort = self.lib.prefs.sort;
                 egui::ComboBox::from_id_salt("sort")
                     .selected_text(format!("Sort: {}", sort.label()))
@@ -972,6 +1292,30 @@ impl App {
                 if sort != self.lib.prefs.sort {
                     actions.push(Action::SetSort(sort));
                 }
+
+                let mut sleep = self.sleep_minutes;
+                egui::ComboBox::from_id_salt("sleep")
+                    .selected_text(if sleep == 0 {
+                        "Sleep: off".to_string()
+                    } else {
+                        format!("Sleep: {sleep} min")
+                    })
+                    .show_ui(ui, |ui| {
+                        for minutes in [0u32, 15, 30, 60, 90] {
+                            let text = if minutes == 0 {
+                                "Off".to_string()
+                            } else {
+                                format!("{minutes} minutes")
+                            };
+                            ui.selectable_value(&mut sleep, minutes, text);
+                        }
+                    });
+                if sleep != self.sleep_minutes {
+                    self.sleep_minutes = sleep;
+                    self.sleep_at =
+                        (sleep > 0).then(|| Instant::now() + Duration::from_secs(u64::from(sleep) * 60));
+                }
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut theme = self.lib.prefs.theme;
                     egui::ComboBox::from_id_salt("theme")
@@ -990,11 +1334,12 @@ impl App {
         });
     }
 
-    fn left_panel(&mut self, root: &mut egui::Ui, actions: &mut Vec<Action>, pal: Palette) {
+    fn left_panel(&mut self, root: &mut egui::Ui, actions: &mut Vec<Action>, pal: Palette, open: f32) {
         egui::Panel::left("left")
-            .exact_size(300.0)
+            .exact_size(300.0 * open)
             .resizable(false)
             .show(root, |ui| {
+                ui.set_min_width(300.0);
                 ui.add_space(8.0);
                 ui.label(RichText::new("Add music").size(18.0).strong());
                 ui.label(RichText::new("Paste a YouTube or YouTube Music link.").color(pal.muted));
@@ -1027,6 +1372,23 @@ impl App {
                         .color(pal.muted),
                 );
                 ui.separator();
+                ui.label(RichText::new("Playlists").strong().size(16.0));
+                ui.horizontal(|ui| {
+                    let box_ = ui.add(
+                        TextEdit::singleline(&mut self.new_playlist)
+                            .hint_text("New playlist")
+                            .desired_width(170.0),
+                    );
+                    let enter = box_.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.button("Create").clicked() || enter {
+                        let name = self.new_playlist.trim().to_string();
+                        if !name.is_empty() {
+                            actions.push(Action::CreatePlaylist(name));
+                            self.new_playlist.clear();
+                        }
+                    }
+                });
+                ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Downloads").strong().size(16.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1037,7 +1399,7 @@ impl App {
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("downloads")
-                    .max_height(ui.available_height() - 60.0)
+                    .max_height(ui.available_height() - 84.0)
                     .show(ui, |ui| {
                         if self.downloads.is_empty() {
                             ui.label(RichText::new("No downloads yet.").color(pal.muted));
@@ -1060,13 +1422,13 @@ impl App {
                         }
                     });
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    if ui.small_button("Export library backup").clicked() {
+                        actions.push(Action::ExportBackup);
+                    }
                     ui.label(
-                        RichText::new(format!(
-                            "Data folder: {}",
-                            library::data_dir().display()
-                        ))
-                        .small()
-                        .color(pal.muted),
+                        RichText::new(format!("Data folder: {}", library::data_dir().display()))
+                            .small()
+                            .color(pal.muted),
                     );
                     ui.label(
                         RichText::new(format!("{} tracks in library", self.lib.tracks.len()))
@@ -1093,6 +1455,22 @@ impl App {
             .as_ref()
             .map(|t| t.settings.clone())
             .unwrap_or_default();
+        let muted = self.lib.prefs.muted;
+        let loop_text = match (self.loop_a, self.loop_b) {
+            (None, _) => "Loop: off".to_string(),
+            (Some(a), None) => format!("Loop from {}", fmt_time(a)),
+            (Some(a), Some(b)) => format!("Loop {} to {}", fmt_time(a), fmt_time(b)),
+        };
+        let loop_button = match (self.loop_a, self.loop_b) {
+            (None, _) => "Loop",
+            (Some(_), None) => "Set B",
+            (Some(_), Some(_)) => "A-B",
+        };
+        let time_text = if self.show_remaining {
+            format!("-{}", fmt_time((duration - position).max(0.0)))
+        } else {
+            fmt_time(duration)
+        };
 
         egui::Panel::bottom("player").show(root, |ui| {
             ui.add_space(8.0);
@@ -1132,6 +1510,12 @@ impl App {
                         actions.push(Action::Volume(volume));
                     }
                     ui.label(RichText::new("Volume").small().color(pal.muted));
+                    if ui
+                        .add_enabled(true, egui::Button::new(if muted { "Muted" } else { "Mute" }).selected(muted))
+                        .clicked()
+                    {
+                        actions.push(Action::ToggleMute);
+                    }
                     ui.add_space(8.0);
 
                     let mut speed = settings.speed;
@@ -1211,6 +1595,13 @@ impl App {
                     if ui.selectable_label(repeat != RepeatMode::Off, repeat_text).clicked() {
                         actions.push(Action::CycleRepeat);
                     }
+                    if ui
+                        .selectable_label(self.loop_a.is_some(), loop_button)
+                        .on_hover_text(loop_text.clone())
+                        .clicked()
+                    {
+                        actions.push(Action::CycleLoop);
+                    }
                 });
             });
 
@@ -1231,10 +1622,14 @@ impl App {
                 } else if resp.dragged() {
                     self.seek_preview = Some(pos);
                 }
-                ui.label(RichText::new(fmt_time(duration)).monospace().color(pal.muted));
+                let time = ui.add(
+                    Label::new(RichText::new(time_text).monospace().color(pal.muted)).sense(Sense::click()),
+                );
+                if time.on_hover_text("Click: total or time left").clicked() {
+                    actions.push(Action::ToggleRemaining);
+                }
             });
             ui.add_space(6.0);
-            let _ = playing;
         });
     }
 
@@ -1255,11 +1650,17 @@ impl App {
                 }
             }
 
+            let total: f64 = visible.iter().map(|&i| self.lib.tracks[i].duration_secs).sum();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} tracks", visible.len())).color(pal.muted));
-                if self.favorites_only {
-                    ui.label(RichText::new("Favorites only").color(pal.accent));
+                ui.label(RichText::new(format!("{} tracks  |  {}", visible.len(), fmt_total(total))).color(pal.muted));
+                if !self.queue.is_empty() {
+                    ui.label(RichText::new(format!("Up next: {}", self.queue.len())).color(pal.accent));
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.selectable_label(self.lib.prefs.grid, "Grid view").clicked() {
+                        actions.push(Action::ToggleGrid);
+                    }
+                });
             });
             ui.add_space(4.0);
 
@@ -1275,23 +1676,136 @@ impl App {
                 return;
             }
             if visible.is_empty() {
-                ui.label(RichText::new("No tracks match your search or filter.").color(pal.muted));
+                ui.label(RichText::new("No tracks match this view or search.").color(pal.muted));
                 return;
             }
 
             let current = self.current.as_deref();
             let playing = self.engine.is_playing();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, ROW_H, visible.len(), |ui, range| {
-                    for row in range {
-                        let track = &self.lib.tracks[visible[row]];
-                        let is_current = current == Some(track.id.as_str());
-                        let cover = self.covers.get(&track.id).and_then(|c| c.as_ref());
-                        draw_row(ui, track, is_current, is_current && playing, cover, pal, actions);
-                    }
-                });
+            if self.lib.prefs.grid {
+                let cols = ((ui.available_width() + 8.0) / (CARD_W + 8.0)).floor().max(1.0) as usize;
+                let rows = visible.len().div_ceil(cols);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, CARD_H, rows, |ui, range| {
+                        for row in range {
+                            ui.horizontal(|ui| {
+                                for c in 0..cols {
+                                    let Some(&idx) = visible.get(row * cols + c) else { break };
+                                    let track = &self.lib.tracks[idx];
+                                    let is_current = current == Some(track.id.as_str());
+                                    let cover = self.covers.get(&track.id).and_then(|c| c.as_ref());
+                                    draw_card(ui, track, is_current, cover, &self.lib.playlists, pal, actions);
+                                }
+                            });
+                        }
+                    });
+            } else {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_rows(ui, ROW_H, visible.len(), |ui, range| {
+                        for row in range {
+                            let track = &self.lib.tracks[visible[row]];
+                            let is_current = current == Some(track.id.as_str());
+                            let cover = self.covers.get(&track.id).and_then(|c| c.as_ref());
+                            draw_row(
+                                ui,
+                                track,
+                                is_current,
+                                is_current && playing,
+                                cover,
+                                &self.lib.playlists,
+                                pal,
+                                actions,
+                            );
+                        }
+                    });
+            }
         });
+    }
+
+    fn show_info(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.info.clone() else { return };
+        let Some(i) = self.lib.find(&id) else {
+            self.info = None;
+            return;
+        };
+        let t = self.lib.tracks[i].clone();
+        let mut open = true;
+        Window::new("Track info")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&t.title).strong().size(16.0));
+                ui.label(if t.artist.is_empty() { "Unknown artist" } else { t.artist.as_str() });
+                ui.separator();
+                let rating = if t.settings.rating == 0 {
+                    "Unrated".to_string()
+                } else {
+                    format!("{} / 5", t.settings.rating)
+                };
+                let last = if t.settings.last_played == 0 {
+                    "Never".to_string()
+                } else {
+                    fmt_date(t.settings.last_played)
+                };
+                let mut rows: Vec<(&str, String)> = vec![
+                    ("Length", fmt_time(t.duration_secs)),
+                    ("Plays", t.settings.plays.to_string()),
+                    ("Rating", rating),
+                    ("Favorite", if t.settings.favorite { "Yes".into() } else { "No".into() }),
+                    ("Speed", format!("{}x", t.settings.speed)),
+                    ("Volume", format!("{:.0}%", t.settings.volume * 100.0)),
+                    ("Added", fmt_date(t.added_at)),
+                    ("Last played", last),
+                    ("Source", t.source.clone()),
+                    ("Audio file", t.audio.display().to_string()),
+                ];
+                if let Some(video) = &t.video {
+                    rows.push(("Video file", video.display().to_string()));
+                }
+                egui::Grid::new("info-grid")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, value) in rows {
+                            ui.label(RichText::new(key).strong());
+                            ui.label(value);
+                            ui.end_row();
+                        }
+                    });
+            });
+        if !open {
+            self.info = None;
+        }
+    }
+
+    fn show_help(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let mut open = true;
+        Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("help-grid")
+                    .num_columns(2)
+                    .spacing([24.0, 6.0])
+                    .show(ui, |ui| {
+                        for (key, what) in SHORTCUTS {
+                            ui.label(RichText::new(key).monospace().strong());
+                            ui.label(what);
+                            ui.end_row();
+                        }
+                    });
+            });
+        if !open {
+            self.help_open = false;
+        }
     }
 }
 
@@ -1317,12 +1831,24 @@ impl eframe::App for App {
 
         let mut actions = Vec::new();
         self.collect_keys(ctx, &mut actions);
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(search_id()));
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.help_open = false;
+            self.info = None;
+        }
+        let open = ctx.animate_bool_with_time(uid("sidebar"), self.sidebar_open, 0.22);
         self.top_bar(root, &mut actions, pal);
-        self.left_panel(root, &mut actions, pal);
+        if open > 0.01 {
+            self.left_panel(root, &mut actions, pal, open);
+        }
         self.bottom_bar(root, &mut actions, pal);
         self.central_panel(root, &visible, &mut actions, pal);
         self.show_toasts(ctx, pal);
         self.show_import(ctx);
+        self.show_info(ctx);
+        self.show_help(ctx);
 
         for action in actions {
             self.apply(action);
@@ -1438,6 +1964,32 @@ fn pill(painter: &egui::Painter, right: f32, cy: f32, text: &str, fill: Color32,
     rect.left() - 6.0
 }
 
+#[allow(deprecated)]
+fn uid(name: &'static str) -> Id {
+    Id::new(name)
+}
+
+fn search_id() -> Id {
+    uid("search-box")
+}
+
+/// "2 h 5 min" style length for the header.
+fn fmt_total(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    let (h, m) = (total / 3600, (total % 3600) / 60);
+    if h > 0 {
+        format!("{h} h {m} min")
+    } else {
+        format!("{m} min")
+    }
+}
+
+fn fmt_date(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%d %b %Y, %H:%M").to_string())
+        .unwrap_or_default()
+}
+
 /// One library row: cover, title, artist, and badges. Clicking plays it.
 fn draw_row(
     ui: &mut egui::Ui,
@@ -1445,6 +1997,7 @@ fn draw_row(
     is_current: bool,
     is_playing: bool,
     cover: Option<&TextureHandle>,
+    playlists: &[Playlist],
     pal: Palette,
     actions: &mut Vec<Action>,
 ) {
@@ -1459,10 +2012,7 @@ fn draw_row(
     };
     painter.rect_filled(rect.shrink2(vec2(2.0, 3.0)), CornerRadius::same(12), fill);
 
-    let cover_rect = Rect::from_min_size(
-        rect.min + vec2(12.0, (ROW_H - 44.0) / 2.0),
-        Vec2::splat(44.0),
-    );
+    let cover_rect = Rect::from_min_size(rect.min + vec2(12.0, (ROW_H - 44.0) / 2.0), Vec2::splat(44.0));
     match cover {
         Some(tex) => {
             painter.image(tex.id(), cover_rect, full_uv(), Color32::WHITE);
@@ -1479,7 +2029,7 @@ fn draw_row(
 
     let text_rect = Rect::from_min_max(
         pos2(cover_rect.right() + 12.0, rect.top() + 6.0),
-        pos2(rect.right() - 230.0, rect.bottom() - 6.0),
+        pos2(rect.right() - 260.0, rect.bottom() - 6.0),
     );
     let artist = if track.artist.is_empty() { "Unknown artist" } else { track.artist.as_str() };
     let title_color = if is_current { pal.accent } else { pal.text };
@@ -1501,6 +2051,9 @@ fn draw_row(
     if track.settings.favorite {
         x = pill(&painter, x, cy, "Favorite", pal.accent.gamma_multiply(0.35), pal.text);
     }
+    if track.settings.rating > 0 {
+        x = pill(&painter, x, cy, &format!("{}/5", track.settings.rating), pal.surface, pal.text);
+    }
     if track.video.is_some() && track.settings.video {
         x = pill(&painter, x, cy, "VIDEO", pal.surface, pal.text);
     }
@@ -1511,34 +2064,138 @@ fn draw_row(
     if resp.clicked() {
         actions.push(Action::Play(track.id.clone()));
     }
-    resp.context_menu(|ui| {
-        if ui.button("Play").clicked() {
-            actions.push(Action::Play(track.id.clone()));
-            ui.close();
+    resp.context_menu(|ui| track_menu(ui, track, playlists, actions));
+}
+
+/// One grid card: square cover that lifts on hover, title and artist below.
+fn draw_card(
+    ui: &mut egui::Ui,
+    track: &Track,
+    is_current: bool,
+    cover: Option<&TextureHandle>,
+    playlists: &[Playlist],
+    pal: Palette,
+    actions: &mut Vec<Action>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H - 8.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.15);
+    let painter = ui.painter().clone();
+
+    let side = CARD_W - 8.0;
+    let grow = 4.0 * hover;
+    let base_top = rect.top() + 4.0;
+    let img = Rect::from_center_size(
+        pos2(rect.center().x, base_top + side / 2.0 - grow),
+        Vec2::splat(side + 2.0 * grow),
+    );
+    match cover {
+        Some(tex) => {
+            painter.image(tex.id(), img, full_uv(), Color32::WHITE);
         }
-        let fav_text = if track.settings.favorite {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        if ui.button(fav_text).clicked() {
-            actions.push(Action::ToggleFavorite(track.id.clone()));
-            ui.close();
-        }
-        if track.video.is_some() {
-            let video_text = if track.settings.video { "Turn video off" } else { "Turn video on" };
-            if ui.button(video_text).clicked() {
-                actions.push(Action::ToggleVideoOf(track.id.clone()));
+        None => draw_placeholder(&painter, img, track),
+    }
+    if is_current {
+        painter.rect_stroke(
+            img.expand(2.0),
+            CornerRadius::same(14),
+            Stroke::new(2.0, pal.accent),
+            StrokeKind::Outside,
+        );
+    }
+
+    let title_color = if is_current { pal.accent } else { pal.text };
+    let ty = base_top + side + 8.0;
+    painter.text(
+        pos2(rect.left() + 4.0, ty),
+        Align2::LEFT_TOP,
+        short(&track.title, 20),
+        FontId::proportional(13.0),
+        title_color,
+    );
+    let artist = if track.artist.is_empty() { "Unknown artist" } else { track.artist.as_str() };
+    painter.text(
+        pos2(rect.left() + 4.0, ty + 18.0),
+        Align2::LEFT_TOP,
+        short(artist, 24),
+        FontId::proportional(11.5),
+        pal.muted,
+    );
+
+    if resp.clicked() {
+        actions.push(Action::Play(track.id.clone()));
+    }
+    resp.context_menu(|ui| track_menu(ui, track, playlists, actions));
+}
+
+/// Right-click menu shared by list rows and grid cards.
+fn track_menu(ui: &mut egui::Ui, track: &Track, playlists: &[Playlist], actions: &mut Vec<Action>) {
+    let id = track.id.clone();
+    if ui.button("Play").clicked() {
+        actions.push(Action::Play(id.clone()));
+        ui.close();
+    }
+    if ui.button("Play next").clicked() {
+        actions.push(Action::PlayNext(id.clone()));
+        ui.close();
+    }
+    let fav_text = if track.settings.favorite { "Remove from favorites" } else { "Add to favorites" };
+    if ui.button(fav_text).clicked() {
+        actions.push(Action::ToggleFavorite(id.clone()));
+        ui.close();
+    }
+    ui.menu_button("Rating", |ui| {
+        for r in 0..=5u8 {
+            let label = if r == 0 { "Unrated".to_string() } else { format!("{r} / 5") };
+            if ui.selectable_label(track.settings.rating == r, label).clicked() {
+                actions.push(Action::SetRating(id.clone(), r));
                 ui.close();
             }
         }
-        ui.separator();
-        if ui.button("Remove from library").clicked() {
-            actions.push(Action::Remove(track.id.clone()));
+    });
+    if track.video.is_some() {
+        let video_text = if track.settings.video { "Turn video off" } else { "Turn video on" };
+        if ui.button(video_text).clicked() {
+            actions.push(Action::ToggleVideoOf(id.clone()));
             ui.close();
         }
+    }
+    ui.menu_button("Playlists", |ui| {
+        if playlists.is_empty() {
+            ui.label("Create a playlist on the left first.");
+        }
+        for p in playlists {
+            let has = p.ids.contains(&id);
+            let text = if has { format!("Remove from {}", p.name) } else { format!("Add to {}", p.name) };
+            if ui.button(text).clicked() {
+                actions.push(if has {
+                    Action::RemoveFromPlaylist(p.name.clone(), id.clone())
+                } else {
+                    Action::AddToPlaylist(p.name.clone(), id.clone())
+                });
+                ui.close();
+            }
+        }
     });
+    ui.separator();
+    if ui.button("Track info").clicked() {
+        actions.push(Action::ShowInfo(id.clone()));
+        ui.close();
+    }
+    if track.source.starts_with("http") && ui.button("Open source page").clicked() {
+        actions.push(Action::OpenSource(track.source.clone()));
+        ui.close();
+    }
+    if ui.button("Show file location").clicked() {
+        actions.push(Action::Reveal(track.audio.clone()));
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Remove from library").clicked() {
+        actions.push(Action::Remove(id));
+        ui.close();
+    }
 }
+
 
 #[cfg(test)]
 mod tests {
