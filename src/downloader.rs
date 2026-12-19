@@ -218,31 +218,26 @@ fn stage_text(line: &str) -> Option<&'static str> {
     }
 }
 
-/// Copies the audio track out of a downloaded video, without re-encoding
-/// when the stream is already AAC.
+/// Extracts the audio track from a downloaded video as AAC in an MP4 container.
+///
+/// The audio is always re-encoded (rather than copied) so the output format is
+/// predictable, and the result is checked with the same decoder used for playback.
 fn extract_audio(video: &Path, audio: &Path) -> Result<()> {
-    let copy = crate::tools::command("ffmpeg")
+    let _ = fs::remove_file(audio);
+    let status = crate::tools::command("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(video)
-        .args(["-vn", "-c:a", "copy"])
+        .args(["-vn", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
         .arg(audio)
         .status()
         .map_err(spawn_error)?;
-    if copy.success() && audio.exists() {
-        return Ok(());
+    if !status.success() || !audio.exists() {
+        bail!("ffmpeg could not extract the audio track");
     }
-    let encode = crate::tools::command("ffmpeg")
-        .args(["-v", "error", "-y", "-i"])
-        .arg(video)
-        .args(["-vn", "-c:a", "aac", "-b:a", "256k"])
-        .arg(audio)
-        .status()
-        .map_err(spawn_error)?;
-    if encode.success() && audio.exists() {
-        Ok(())
-    } else {
-        bail!("ffmpeg could not extract the audio track")
-    }
+    let check = File::open(audio).context("opening extracted audio")?;
+    Decoder::new(BufReader::new(check))
+        .map_err(|e| anyhow!("the extracted audio could not be read ({e})"))?;
+    Ok(())
 }
 
 /// Finds `media.<ext>` in a folder for the first matching extension.
@@ -364,3 +359,5 @@ mod import_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
