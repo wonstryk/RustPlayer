@@ -9,7 +9,6 @@ mod history;
 mod library;
 mod theme;
 mod tools;
-mod video;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

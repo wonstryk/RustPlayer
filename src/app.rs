@@ -9,7 +9,6 @@ use crate::downloader::{self, Event as DlEvent};
 use crate::history::{self, HistoryItem, RawEntry};
 use crate::library::{self, Library, RepeatMode, Track};
 use crate::theme::{self, Palette, ThemeKind};
-use crate::video::{self, VideoDecoder};
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontId, Id, Key, Label,
     Layout, Margin, Order, Rect, RichText, Sense, Shape, Stroke, TextEdit, TextureHandle,
@@ -114,9 +113,7 @@ enum Action {
 pub struct App {
     lib: Library,
     engine: Engine,
-    video: Option<VideoDecoder>,
     video_tex: Option<TextureHandle>,
-    video_blocked: Option<String>,
     covers: HashMap<String, Option<TextureHandle>>,
     current: Option<String>,
     context: Vec<String>,
@@ -153,9 +150,7 @@ impl App {
         let mut app = Self {
             lib,
             engine: Engine::new(),
-            video: None,
             video_tex: None,
-            video_blocked: None,
             covers: HashMap::new(),
             current: None,
             context: Vec::new(),
@@ -178,8 +173,8 @@ impl App {
             rng: seed | 1,
         };
 
-        if !app.engine.has_output() {
-            app.toast("No audio output device was found. Playback is unavailable.".into(), true);
+        if let Some(err) = app.engine.load_error().map(|e| e.to_string()) {
+            app.toast(err, true);
         }
         // Reopen the track that was playing last time, paused at its position.
         if let Some(id) = app.lib.prefs.last_track.clone() {
@@ -266,32 +261,21 @@ impl App {
         self.save_resume();
         let Some(i) = self.lib.find(id) else { return false };
         let track = self.lib.tracks[i].clone();
-        let mut result = self.engine.load(
-            &track.audio,
+        let want_video = track.settings.video && track.video.is_some();
+        let media = track.video.clone().unwrap_or_else(|| track.audio.clone());
+        let result = self.engine.load(
+            &media,
             track.settings.resume_secs,
             track.settings.speed,
             track.settings.volume,
+            want_video,
         );
-        // Older downloads may have a broken audio file. Rebuild it from the video once.
-        if let (Err(_), Some(video)) = (&result, track.video.as_ref()) {
-            self.toast(format!("Repairing audio for \"{}\"...", track.title), false);
-            if downloader::repair_audio(video, &track.audio).is_ok() {
-                result = self.engine.load(
-                    &track.audio,
-                    track.settings.resume_secs,
-                    track.settings.speed,
-                    track.settings.volume,
-                );
-            }
-        }
         if let Err(err) = result {
             self.toast(format!("Could not play \"{}\": {err}", track.title), true);
             return false;
         }
         self.current = Some(id.to_string());
-        self.video = None;
         self.video_tex = None;
-        self.video_blocked = None;
         self.seek_preview = None;
         if autoplay {
             self.engine.play();
@@ -415,8 +399,6 @@ impl App {
         if let Err(err) = self.engine.seek(to) {
             self.toast(err.to_string(), true);
         }
-        // The video decoder restarts at the new position on the next frame.
-        self.video = None;
         self.save_resume();
     }
 
@@ -472,11 +454,11 @@ impl App {
         settings.video = !settings.video;
         let on = settings.video;
         self.dirty = true;
-        if on {
-            self.video_blocked = None;
-        } else if self.current.as_deref() == Some(id) {
-            self.video = None;
-            self.video_tex = None;
+        if self.current.as_deref() == Some(id) {
+            self.engine.set_video(on);
+            if !on {
+                self.video_tex = None;
+            }
         }
     }
 
@@ -484,7 +466,6 @@ impl App {
         if self.current.as_deref() == Some(id) {
             self.engine.unload();
             self.current = None;
-            self.video = None;
             self.video_tex = None;
         }
         self.lib.remove(id);
@@ -494,45 +475,19 @@ impl App {
         self.toast("Removed from library".into(), false);
     }
 
-    /// Creates the video decoder for the current track when it should be showing.
-    fn sync_video(&mut self) {
-        let Some(i) = self.current_index() else {
-            self.drop_video();
-            return;
-        };
-        let (wanted, id, path) = {
-            let t = &self.lib.tracks[i];
-            (t.settings.video, t.id.clone(), t.video.clone())
-        };
-        let Some(path) = path.filter(|_| wanted) else {
-            self.drop_video();
-            return;
-        };
-        if self.video.is_some() || self.video_blocked.as_deref() == Some(id.as_str()) {
-            return;
-        }
-        match VideoDecoder::start(&path, self.engine.position()) {
-            Ok(decoder) => self.video = Some(decoder),
-            Err(err) => {
-                self.video_blocked = Some(id);
-                self.toast(err.to_string(), true);
-            }
-        }
+    /// Whether the current track should show its picture.
+    fn video_wanted(&self) -> bool {
+        self.current_index()
+            .is_some_and(|i| self.lib.tracks[i].settings.video && self.lib.tracks[i].video.is_some())
     }
 
-    fn drop_video(&mut self) {
-        if self.video.is_some() || self.video_tex.is_some() {
-            self.video = None;
-            self.video_tex = None;
-        }
-    }
-
-    /// Uploads the newest decoded frame that is due at the audio clock.
+    /// Uploads the newest video frame from libVLC to the UI texture.
     fn pump_video(&mut self, ctx: &egui::Context) {
-        let now = self.engine.position();
-        let Some(decoder) = self.video.as_mut() else { return };
-        let Some(frame) = decoder.frame_for(now) else { return };
-        let image = ColorImage::from_rgba_unmultiplied([video::FRAME_W, video::FRAME_H], &frame.rgba);
+        if !self.video_wanted() {
+            return;
+        }
+        let Some(frame) = self.engine.take_frame() else { return };
+        let image = ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
         match &mut self.video_tex {
             Some(tex) => tex.set(image, TextureOptions::LINEAR),
             None => {
@@ -939,7 +894,7 @@ impl App {
     }
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
-        if self.video.is_some() {
+        if self.video_wanted() {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.engine.is_playing() {
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -1285,7 +1240,7 @@ impl App {
 
     fn central_panel(&self, root: &mut egui::Ui, visible: &[usize], actions: &mut Vec<Action>, pal: Palette) {
         egui::CentralPanel::default().show(root, |ui| {
-            if self.video.is_some() {
+            if self.video_wanted() {
                 if let Some(tex) = &self.video_tex {
                     let avail = ui.available_width();
                     let w = (avail.min(480.0 * 16.0 / 9.0 * 0.9)).min(avail);
@@ -1355,7 +1310,6 @@ impl eframe::App for App {
         self.pump_queue(ctx);
         self.handle_dropped_files(ctx);
         self.playback_tick();
-        self.sync_video();
         self.pump_video(ctx);
 
         let visible = self.visible_indices();

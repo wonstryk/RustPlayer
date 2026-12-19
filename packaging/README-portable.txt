@@ -7,6 +7,14 @@ Your library and downloaded media are stored in the "data" folder next to
 rustplayer.exe, so you can carry the whole folder on a USB drive. If that
 folder cannot be written to, the player falls back to your user profile.
 
+Playback needs VLC's playback library. Install VLC from https://www.videolan.org
+(64-bit), then copy these from its install folder (C:\Program Files\VideoLAN\VLC)
+into the RustPlayer folder:
+
+  libvlc.dll
+  libvlccore.dll
+  plugins   (the whole folder)
+
 Downloads need two helper programs. Put these next to rustplayer.exe:
 
   yt-dlp.exe   https://github.com/yt-dlp/yt-dlp/releases

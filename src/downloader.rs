@@ -240,11 +240,6 @@ fn extract_audio(video: &Path, audio: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rebuilds a track's playable audio from its saved video (used to repair older downloads).
-pub fn repair_audio(video: &Path, audio: &Path) -> Result<()> {
-    extract_audio(video, audio)
-}
-
 /// Finds `media.<ext>` in a folder for the first matching extension.
 fn find_media(dir: &Path, exts: &[&str]) -> Option<PathBuf> {
     exts.iter().find_map(|ext| {
