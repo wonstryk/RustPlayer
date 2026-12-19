@@ -193,6 +193,11 @@ pub struct App {
     help_open: bool,
     show_remaining: bool,
     sidebar_open: bool,
+    list_key: u64,
+    list_anim: Instant,
+    track_anim: Instant,
+    play_anim: Instant,
+    last_anim: Instant,
     url_input: String,
     downloads: Vec<Download>,
     running: usize,
@@ -240,6 +245,11 @@ impl App {
             help_open: false,
             show_remaining: false,
             sidebar_open: true,
+            list_key: 0,
+            list_anim: Instant::now(),
+            track_anim: Instant::now() - Duration::from_secs(10),
+            play_anim: Instant::now() - Duration::from_secs(10),
+            last_anim: Instant::now(),
             url_input: String::new(),
             downloads: Vec::new(),
             running: 0,
@@ -270,6 +280,7 @@ impl App {
     }
 
     fn toast(&mut self, text: String, error: bool) {
+        self.kick();
         self.toasts.push(Toast {
             text,
             at: Instant::now(),
@@ -436,6 +447,8 @@ impl App {
             return false;
         }
         self.current = Some(id.to_string());
+        self.track_anim = Instant::now();
+        self.kick();
         self.video_tex = None;
         self.seek_preview = None;
         self.loop_a = None;
@@ -448,6 +461,11 @@ impl App {
         self.lib.prefs.last_track = Some(id.to_string());
         self.dirty = true;
         true
+    }
+
+    /// Marks that something is animating so the UI keeps redrawing smoothly.
+    fn kick(&mut self) {
+        self.last_anim = Instant::now();
     }
 
     fn toggle_play(&mut self) {
@@ -959,7 +977,11 @@ impl App {
                 self.shuffle_played.clear();
                 self.load_track(&id, true);
             }
-            Action::TogglePlay => self.toggle_play(),
+            Action::TogglePlay => {
+                self.play_anim = Instant::now();
+                self.kick();
+                self.toggle_play();
+            }
             Action::Next => self.step(true, true),
             Action::Prev => {
                 if self.engine.position() > 3.0 {
@@ -1169,15 +1191,19 @@ impl App {
                 for t in &self.toasts {
                     let age = t.at.elapsed().as_secs_f32();
                     let alpha = (age / 0.25).min(1.0) * ((5.0 - age) / 0.6).clamp(0.0, 1.0);
+                    let slide = 1.0 - ease_out(age / 0.35);
                     let fill = if t.error { DANGER } else { pal.surface_hi };
                     let fg = if t.error { Color32::WHITE } else { pal.text };
-                    egui::Frame::default()
-                        .fill(fill.gamma_multiply(alpha))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(&t.text).color(fg.gamma_multiply(alpha)));
-                        });
+                    ui.horizontal(|ui| {
+                        ui.add_space(slide * 80.0);
+                        egui::Frame::default()
+                            .fill(fill.gamma_multiply(alpha))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&t.text).color(fg.gamma_multiply(alpha)));
+                            });
+                    });
                     ui.add_space(6.0);
                 }
             });
@@ -1185,6 +1211,9 @@ impl App {
     }
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.last_anim.elapsed() < Duration::from_millis(1000) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         if self.sleep_at.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1466,6 +1495,7 @@ impl App {
             .map(|t| t.settings.clone())
             .unwrap_or_default();
         let muted = self.lib.prefs.muted;
+        let k = ease_out(self.track_anim.elapsed().as_secs_f32() / 0.45);
         let loop_text = match (self.loop_a, self.loop_b) {
             (None, _) => "Loop: off".to_string(),
             (Some(a), None) => format!("Loop from {}", fmt_time(a)),
@@ -1491,14 +1521,18 @@ impl App {
                 let painter = ui.painter().clone();
                 match (&cover, &current) {
                     (Some(tex), _) => {
-                        painter.image(tex.id(), rect, full_uv(), Color32::WHITE);
+                        let art = Rect::from_center_size(rect.center(), Vec2::splat(52.0 * (0.7 + 0.3 * k)));
+                        painter.image(tex.id(), art, full_uv(), Color32::WHITE);
                     }
-                    (None, Some(track)) => draw_placeholder(&painter, rect, track),
+                    (None, Some(track)) => {
+                        let art = Rect::from_center_size(rect.center(), Vec2::splat(52.0 * (0.7 + 0.3 * k)));
+                        draw_placeholder(&painter, art, track)
+                    }
                     (None, None) => {
                         painter.rect_filled(rect, CornerRadius::same(8), pal.surface);
                     }
                 }
-                ui.add_space(8.0);
+                ui.add_space(8.0 + (1.0 - k) * 26.0);
                 ui.vertical(|ui| {
                     ui.set_width(230.0);
                     let title = current.as_ref().map(|t| t.title.as_str()).unwrap_or("Nothing playing");
@@ -1587,6 +1621,14 @@ impl App {
                     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
                     let painter = ui.painter().clone();
                     painter.circle_filled(rect.center(), 26.0 + 2.0 * hover, pal.accent);
+                    let ripple = self.play_anim.elapsed().as_secs_f32() / 0.55;
+                    if ripple < 1.0 {
+                        painter.circle_stroke(
+                            rect.center(),
+                            26.0 + 24.0 * ease_out(ripple),
+                            Stroke::new(2.0, pal.accent.gamma_multiply(1.0 - ripple)),
+                        );
+                    }
                     draw_play_pause(&painter, rect.shrink(16.0), morph, pal.accent_text);
                     if resp.clicked() {
                         actions.push(Action::TogglePlay);
@@ -1737,6 +1779,8 @@ impl App {
 
             let current = self.current.as_deref();
             let playing = self.engine.is_playing();
+            let since = self.list_anim.elapsed().as_secs_f32();
+            let stagger = |index: usize| ease_out((since - (index as f32 * 0.05).min(0.6)) / 0.5);
             if self.lib.prefs.grid {
                 let cols = ((ui.available_width() + 8.0) / (CARD_W + 8.0)).floor().max(1.0) as usize;
                 let rows = visible.len().div_ceil(cols);
@@ -1750,7 +1794,8 @@ impl App {
                                     let track = &self.lib.tracks[idx];
                                     let is_current = current == Some(track.id.as_str());
                                     let cover = self.covers.get(&track.id).and_then(|c| c.as_ref());
-                                    draw_card(ui, track, is_current, cover, &self.lib.playlists, pal, actions);
+                                    let enter = stagger(row * cols + c);
+                                    draw_card(ui, track, is_current, cover, &self.lib.playlists, pal, enter, actions);
                                 }
                             });
                         }
@@ -1763,16 +1808,20 @@ impl App {
                             let track = &self.lib.tracks[visible[row]];
                             let is_current = current == Some(track.id.as_str());
                             let cover = self.covers.get(&track.id).and_then(|c| c.as_ref());
-                            draw_row(
-                                ui,
-                                track,
-                                is_current,
-                                is_current && playing,
-                                cover,
-                                &self.lib.playlists,
-                                pal,
-                                actions,
-                            );
+                            let enter = stagger(row);
+                            ui.horizontal(|ui| {
+                                ui.add_space((1.0 - enter) * 90.0);
+                                draw_row(
+                                    ui,
+                                    track,
+                                    is_current,
+                                    is_current && playing,
+                                    cover,
+                                    &self.lib.playlists,
+                                    pal,
+                                    actions,
+                                );
+                            });
                         }
                     });
             }
@@ -1882,6 +1931,22 @@ impl eframe::App for App {
         self.pump_video(ctx);
 
         let visible = self.visible_indices();
+        let key = format!(
+            "{}|{}|{:?}|{}|{}",
+            self.view.label(),
+            self.search,
+            self.lib.prefs.sort,
+            self.lib.prefs.grid,
+            visible.len()
+        );
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let key_hash = hasher.finish();
+        if key_hash != self.list_key {
+            self.list_key = key_hash;
+            self.list_anim = Instant::now();
+            self.kick();
+        }
         self.ensure_covers(ctx, &visible);
 
         let mut actions = Vec::new();
@@ -2032,6 +2097,11 @@ fn card(ui: &mut egui::Ui, pal: Palette, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+/// Ease-out curve: fast start, soft landing. Input is clamped to 0..1.
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
 #[allow(deprecated)]
 fn uid(name: &'static str) -> Id {
     Id::new(name)
@@ -2095,12 +2165,19 @@ fn draw_row(
         None => draw_placeholder(&painter, cover_rect, track),
     }
     if is_current && is_playing {
-        let pulse = 0.75 + 0.25 * (ui.ctx().input(|i| i.time) * 4.0).sin() as f32;
-        painter.rect_filled(
-            Rect::from_min_size(rect.min + vec2(3.0, 16.0), vec2(4.0, ROW_H - 32.0)),
-            CornerRadius::same(2),
-            pal.accent.gamma_multiply(pulse),
-        );
+        // Three bouncing bars on the cover corner.
+        let t = ui.ctx().input(|i| i.time) as f32;
+        let base = cover_rect.right_bottom() - vec2(7.0, 7.0);
+        painter.circle_filled(base, 12.0, pal.bg);
+        for k in 0..3 {
+            let h = 4.0 + 9.0 * (0.5 + 0.5 * (t * 7.0 + k as f32 * 2.1).sin());
+            let x = base.x - 5.0 + k as f32 * 4.0;
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x - 1.5, base.y + 5.0 - h), pos2(x + 1.5, base.y + 5.0)),
+                CornerRadius::same(1),
+                pal.accent,
+            );
+        }
     }
 
     let text_rect = Rect::from_min_max(
@@ -2151,13 +2228,14 @@ fn draw_card(
     cover: Option<&TextureHandle>,
     playlists: &[Playlist],
     pal: Palette,
+    enter: f32,
     actions: &mut Vec<Action>,
 ) {
     let (rect, resp) = ui.allocate_exact_size(vec2(CARD_W, CARD_H - 8.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.15);
     let painter = ui.painter().clone();
 
-    let side = CARD_W - 8.0;
+    let side = (CARD_W - 8.0) * (0.8 + 0.2 * enter);
     let grow = 4.0 * hover;
     let base_top = rect.top() + 4.0;
     let img = Rect::from_center_size(
@@ -2166,7 +2244,7 @@ fn draw_card(
     );
     match cover {
         Some(tex) => {
-            painter.image(tex.id(), img, full_uv(), Color32::WHITE);
+            painter.image(tex.id(), img, full_uv(), Color32::WHITE.gamma_multiply(enter));
         }
         None => draw_placeholder(&painter, img, track),
     }
