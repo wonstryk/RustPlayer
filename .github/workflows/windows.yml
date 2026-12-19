@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -23,7 +23,7 @@ jobs:
           Copy-Item packaging/README-portable.txt dist/RustPlayer/
           Compress-Archive -Path dist/RustPlayer -DestinationPath RustPlayer-windows-portable.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: RustPlayer-windows-portable
           path: RustPlayer-windows-portable.zip
