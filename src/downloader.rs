@@ -227,7 +227,7 @@ fn extract_audio(video: &Path, audio: &Path) -> Result<()> {
     let status = crate::tools::command("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(video)
-        .args(["-vn", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+        .args(["-vn", "-c:a", "aac", "-b:a", "256k", "-ac", "2", "-ar", "44100", "-movflags", "+faststart"])
         .arg(audio)
         .status()
         .map_err(spawn_error)?;
@@ -359,5 +359,7 @@ mod import_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
 
 
