@@ -8,6 +8,7 @@ use crate::audio::Engine;
 use crate::downloader::{self, Event as DlEvent};
 use crate::history::{self, HistoryItem, RawEntry};
 use crate::library::{self, Library, Playlist, RepeatMode, Track};
+use crate::export;
 use crate::tools;
 use crate::theme::{self, Palette, ThemeKind};
 use egui::{
@@ -134,6 +135,12 @@ struct ImportState {
     audio_only: bool,
 }
 
+struct ExportState {
+    done: usize,
+    total: usize,
+    current: String,
+}
+
 struct Toast {
     text: String,
     at: Instant,
@@ -177,6 +184,8 @@ enum Action {
     ExportBackup,
     UpdateYtDlp,
     RetryFailed(String),
+    ExportMp3,
+    OpenExportFolder,
 }
 
 pub struct App {
@@ -211,6 +220,11 @@ pub struct App {
     import: Option<ImportState>,
     next_job: u64,
     dl_tx: Sender<DlEvent>,
+    export_tx: Sender<export::Event>,
+    export_rx: std::sync::mpsc::Receiver<export::Event>,
+    export: Option<ExportState>,
+    pending_export: Option<(Vec<Track>, PathBuf)>,
+    last_export: Option<PathBuf>,
     dl_rx: Receiver<DlEvent>,
     toasts: Vec<Toast>,
     applied_theme: Option<ThemeKind>,
@@ -227,6 +241,7 @@ impl App {
         let theme_kind = lib.prefs.theme;
         theme::apply(&cc.egui_ctx, &theme_kind.palette());
         let (dl_tx, dl_rx) = channel();
+        let (export_tx, export_rx) = channel();
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -264,6 +279,11 @@ impl App {
             import: None,
             next_job: 1,
             dl_tx,
+            export_tx,
+            export_rx,
+            export: None,
+            pending_export: None,
+            last_export: None,
             dl_rx,
             toasts: Vec::new(),
             applied_theme: Some(theme_kind),
@@ -788,6 +808,9 @@ impl App {
 
     /// Starts queued downloads, keeping at most MAX_PARALLEL running at once.
     fn pump_queue(&mut self, ctx: &egui::Context) {
+        if let Some((tracks, dir)) = self.pending_export.take() {
+            export::spawn(tracks, dir, self.export_tx.clone(), ctx.clone());
+        }
         if std::mem::take(&mut self.pending_update) {
             downloader::spawn_update(self.dl_tx.clone(), ctx.clone());
             self.toast("Updating yt-dlp...".into(), false);
@@ -809,6 +832,28 @@ impl App {
             d.status = "Starting".into();
             self.running += 1;
             downloader::spawn(d.job, d.url.clone(), d.audio_only, self.dl_tx.clone(), ctx.clone());
+        }
+    }
+
+    fn drain_exports(&mut self) {
+        while let Ok(event) = self.export_rx.try_recv() {
+            match event {
+                export::Event::Progress { done, total, current } => {
+                    self.export = Some(ExportState { done, total, current });
+                }
+                export::Event::Finished { dir, written, failed } => {
+                    self.export = None;
+                    self.last_export = Some(dir.clone());
+                    if failed.is_empty() {
+                        self.toast(format!("Exported {written} MP3s to {}", dir.display()), false);
+                    } else {
+                        self.toast(
+                            format!("Exported {written} MP3s, {} failed. First error: {}", failed.len(), failed[0]),
+                            true,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1183,6 +1228,32 @@ impl App {
             }
             Action::ExportBackup => self.export_backup(),
             Action::UpdateYtDlp => self.pending_update = true,
+            Action::ExportMp3 => {
+                if self.export.is_some() {
+                    self.toast("An export is already running".into(), false);
+                } else {
+                    let tracks: Vec<Track> = self
+                        .visible_indices()
+                        .into_iter()
+                        .map(|i| self.lib.tracks[i].clone())
+                        .collect();
+                    let name = match &self.view {
+                        View::All => "All tracks".to_string(),
+                        other => other.label(),
+                    };
+                    let dir = library::data_dir().join("exports").join(export::safe_name(&name));
+                    self.export = Some(ExportState { done: 0, total: tracks.len(), current: String::new() });
+                    self.pending_export = Some((tracks, dir.clone()));
+                    self.last_export = Some(dir);
+                }
+            }
+            Action::OpenExportFolder => {
+                if let Some(dir) = self.last_export.clone() {
+                    if let Err(err) = tools::open_external(&dir.to_string_lossy()) {
+                        self.toast(format!("Could not open the folder: {err}"), true);
+                    }
+                }
+            }
             Action::RetryFailed(name) => {
                 for d in self.downloads.iter_mut() {
                     let Some((playlist, track_id)) = d.playlist.clone() else { continue };
@@ -1503,6 +1574,36 @@ impl App {
                             .small()
                             .color(pal.muted),
                     );
+                });
+
+                ui.add_space(10.0);
+                card(ui, pal, |ui| {
+                    ui.label(RichText::new("Share as MP3").strong().size(16.0).color(pal.text));
+                    ui.label(
+                        RichText::new("Converts the tracks in this view to MP3 files with cover art.")
+                            .small()
+                            .color(pal.muted),
+                    );
+                    match &self.export {
+                        Some(e) => {
+                            ui.add(
+                                egui::ProgressBar::new(e.done as f32 / e.total.max(1) as f32)
+                                    .text(format!("{} of {}: {}", e.done, e.total, short(&e.current, 24))),
+                            );
+                        }
+                        None => {
+                            let count = self.visible_indices().len();
+                            if ui
+                                .add_enabled(count > 0, Button::new(format!("Export {count} as MP3")))
+                                .clicked()
+                            {
+                                actions.push(Action::ExportMp3);
+                            }
+                            if self.last_export.is_some() && ui.small_button("Open export folder").clicked() {
+                                actions.push(Action::OpenExportFolder);
+                            }
+                        }
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -2069,6 +2170,7 @@ impl eframe::App for App {
         let pal = theme_kind.palette();
 
         self.drain_downloads();
+        self.drain_exports();
         self.pump_queue(ctx);
         self.handle_dropped_files(ctx);
         self.playback_tick();
