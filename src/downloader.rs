@@ -30,6 +30,16 @@ pub enum Event {
         job: u64,
         message: String,
     },
+    /// A playlist was read: its title and its videos as (video id, title), in order.
+    PlaylistReady {
+        job: u64,
+        name: String,
+        items: Vec<(String, String)>,
+    },
+    PlaylistFailed {
+        job: u64,
+        message: String,
+    },
 }
 
 type Report<'a> = &'a (dyn Fn(Option<f32>, String) + Sync);
@@ -130,6 +140,97 @@ fn run(url: &str, audio_only: bool, report: Report) -> Result<Track> {
         added_at: now_secs(),
         settings: TrackSettings::default(),
     })
+}
+
+/// Reads a playlist in the background; nothing is downloaded here.
+pub fn spawn_playlist(job: u64, url: String, tx: Sender<Event>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let event = match list_playlist(&url) {
+            Ok((name, items)) => Event::PlaylistReady { job, name, items },
+            Err(err) => Event::PlaylistFailed {
+                job,
+                message: format!("{err:#}"),
+            },
+        };
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    });
+}
+
+/// Lists a playlist's title and videos as (video id, title), in playlist order.
+pub fn list_playlist(url: &str) -> Result<(String, Vec<(String, String)>)> {
+    let output = crate::tools::command("yt-dlp")
+        .args(["--flat-playlist", "--yes-playlist", "--no-warnings", "--dump-single-json", url])
+        .output()
+        .map_err(spawn_error)?;
+    ensure_success(&output, "Could not read this playlist")?;
+    let json: Value = serde_json::from_slice(&output.stdout).context("unexpected response from yt-dlp")?;
+    let (name, items) = parse_playlist(&json);
+    if items.is_empty() {
+        bail!("This playlist has no videos, or it is private");
+    }
+    Ok((name, items))
+}
+
+/// Pulls the title and (id, title) entries out of yt-dlp's playlist JSON.
+fn parse_playlist(json: &Value) -> (String, Vec<(String, String)>) {
+    let name = json
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Playlist")
+        .to_string();
+    let items = json
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.get("id")?.as_str()?.to_string();
+                    let title = entry
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
+                    Some((id, title))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (name, items)
+}
+
+#[cfg(test)]
+mod playlist_tests {
+    use super::*;
+
+    #[test]
+    fn reads_playlist_title_and_entries_in_order() {
+        let json: Value = serde_json::json!({
+            "title": "Night Drive",
+            "entries": [
+                {"id": "aaa111", "title": "First"},
+                {"id": "bbb222", "title": "Second"},
+                {"title": "No id, skipped"}
+            ]
+        });
+        let (name, items) = parse_playlist(&json);
+        assert_eq!(name, "Night Drive");
+        assert_eq!(
+            items,
+            vec![
+                ("aaa111".to_string(), "First".to_string()),
+                ("bbb222".to_string(), "Second".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_playlist_gives_no_items() {
+        let (name, items) = parse_playlist(&serde_json::json!({}));
+        assert_eq!(name, "Playlist");
+        assert!(items.is_empty());
+    }
 }
 
 /// Reads metadata without downloading anything.
@@ -273,7 +374,8 @@ pub fn import_local(path: &Path) -> Result<Track> {
 }
 
 /// Makes a value safe to use as a folder name.
-fn sanitize(value: &str) -> String {
+/// Makes a YouTube id safe to use as a folder name and library id.
+pub fn sanitize(value: &str) -> String {
     value
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })

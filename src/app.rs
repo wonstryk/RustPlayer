@@ -121,6 +121,10 @@ struct Download {
     status: String,
     error: Option<String>,
     done: bool,
+    /// True for a playlist link that still has to be read.
+    listing: bool,
+    /// For a video that belongs to a playlist: (playlist name, video id).
+    playlist: Option<(String, String)>,
 }
 
 struct ImportState {
@@ -731,18 +735,21 @@ impl App {
             self.toast("That does not look like a YouTube or YouTube Music link.".into(), true);
             return;
         }
+        let listing = is_playlist_url(&url);
         let job = self.next_job;
         self.next_job += 1;
         self.downloads.push(Download {
             job,
-            label: url.clone(),
+            label: if listing { "Playlist".into() } else { url.clone() },
             url,
             audio_only: self.lib.prefs.audio_only_downloads,
             started: false,
             percent: None,
-            status: "Queued".into(),
+            status: if listing { "Waiting to read playlist".into() } else { "Queued".into() },
             error: None,
             done: false,
+            listing,
+            playlist: None,
         });
         self.url_input.clear();
     }
@@ -767,6 +774,8 @@ impl App {
                 status: "Queued".into(),
                 error: None,
                 done: false,
+                listing: false,
+                playlist: None,
             });
             added += 1;
         }
@@ -776,11 +785,17 @@ impl App {
     /// Starts queued downloads, keeping at most MAX_PARALLEL running at once.
     fn pump_queue(&mut self, ctx: &egui::Context) {
         for d in self.downloads.iter_mut() {
-            if self.running >= MAX_PARALLEL {
-                break;
-            }
             if d.started || d.done || d.error.is_some() {
                 continue;
+            }
+            if d.listing {
+                d.started = true;
+                d.status = "Reading playlist".into();
+                downloader::spawn_playlist(d.job, d.url.clone(), self.dl_tx.clone(), ctx.clone());
+                continue;
+            }
+            if self.running >= MAX_PARALLEL {
+                break;
             }
             d.started = true;
             d.status = "Starting".into();
@@ -812,10 +827,67 @@ impl App {
                     }
                     self.toast(format!("Added \"{title}\""), false);
                 }
-                DlEvent::Failed { job, message } => {
-                    self.running = self.running.saturating_sub(1);
+                DlEvent::PlaylistReady { job, name, items } => {
+                    let index = self.downloads.iter().position(|d| d.job == job);
+                    let playlist_name = unique_playlist_name(&self.lib.playlists, &name);
+                    let audio_only = self.lib.prefs.audio_only_downloads;
+                    let ids: Vec<String> = items.iter().map(|(id, _)| downloader::sanitize(id)).collect();
+                    let mut queued = 0usize;
+                    for ((video_id, title), track_id) in items.iter().zip(ids.iter()) {
+                        if self.lib.find(track_id).is_some() {
+                            continue;
+                        }
+                        let url = format!("https://www.youtube.com/watch?v={video_id}");
+                        let job = self.next_job;
+                        self.next_job += 1;
+                        self.downloads.push(Download {
+                            job,
+                            url,
+                            label: title.clone(),
+                            audio_only,
+                            started: false,
+                            percent: None,
+                            status: "Queued".into(),
+                            error: None,
+                            done: false,
+                            listing: false,
+                            playlist: Some((playlist_name.clone(), track_id.clone())),
+                        });
+                        queued += 1;
+                    }
+                    let total = items.len();
+                    self.lib.playlists.push(Playlist { name: playlist_name.clone(), ids });
+                    self.dirty = true;
+                    if let Some(i) = index {
+                        let d = &mut self.downloads[i];
+                        d.done = true;
+                        d.percent = Some(100.0);
+                        d.status = format!("{total} tracks, {queued} queued");
+                    }
+                    self.view = View::Playlist(playlist_name.clone());
+                    self.toast(format!("Playlist \"{playlist_name}\": {total} tracks, {queued} to download"), false);
+                }
+                DlEvent::PlaylistFailed { job, message } => {
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.job == job) {
                         d.error = Some(message.clone());
+                    }
+                    self.toast(format!("Playlist failed: {message}"), true);
+                }
+                DlEvent::Failed { job, message } => {
+                    self.running = self.running.saturating_sub(1);
+                    let mut removed_from = None;
+                    if let Some(d) = self.downloads.iter_mut().find(|d| d.job == job) {
+                        d.error = Some(message.clone());
+                        if let Some((name, track_id)) = d.playlist.clone() {
+                            removed_from = Some((name, track_id));
+                        }
+                    }
+                    // A playlist video that failed should not stay listed in its playlist.
+                    if let Some((name, track_id)) = removed_from {
+                        if let Some(p) = self.lib.playlists.iter_mut().find(|p| p.name == name) {
+                            p.ids.retain(|x| x != &track_id);
+                        }
+                        self.dirty = true;
                     }
                     self.toast(format!("Download failed: {message}"), true);
                 }
@@ -1372,7 +1444,7 @@ impl App {
                 ui.set_min_width(276.0);
                 card(ui, pal, |ui| {
                     ui.label(RichText::new("Add music").size(18.0).strong().color(pal.text));
-                    ui.label(RichText::new("Paste a YouTube or YouTube Music link.").small().color(pal.muted));
+                    ui.label(RichText::new("Paste a video or playlist link from YouTube or YouTube Music.").small().color(pal.muted));
                     ui.add_space(6.0);
                     let input = ui.add(
                         TextEdit::singleline(&mut self.url_input)
@@ -1447,7 +1519,7 @@ impl App {
                                 if let Some(err) = &d.error {
                                     ui.label(RichText::new(err.as_str()).color(DANGER));
                                 } else if d.done {
-                                    ui.label(RichText::new("Added to library").color(pal.accent));
+                                                ui.label(RichText::new(d.status.as_str()).color(pal.accent));
                                 } else {
                                     ui.add(
                                         egui::ProgressBar::new(d.percent.unwrap_or(0.0) / 100.0)
@@ -2083,6 +2155,48 @@ fn pill(painter: &egui::Painter, right: f32, cy: f32, text: &str, fill: Color32,
     let text_pos = rect.min + vec2(7.0, (18.0 - galley.size().y) / 2.0);
     painter.galley(text_pos, galley, fg);
     rect.left() - 6.0
+}
+
+/// True for a playlist link. A watch link with a list parameter is treated as one video.
+fn is_playlist_url(url: &str) -> bool {
+    url.contains("/playlist?") && url.contains("list=")
+}
+
+/// "Name", or "Name (2)", "Name (3)"... if that name is already taken.
+fn unique_playlist_name(playlists: &[Playlist], base: &str) -> String {
+    let base = base.trim();
+    let base = if base.is_empty() { "Playlist" } else { base };
+    let mut candidate = base.to_string();
+    let mut n = 2;
+    while playlists.iter().any(|p| p.name == candidate) {
+        candidate = format!("{base} ({n})");
+        n += 1;
+    }
+    candidate
+}
+
+#[cfg(test)]
+mod playlist_name_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_playlist_links_only() {
+        assert!(is_playlist_url("https://www.youtube.com/playlist?list=PLabc"));
+        assert!(is_playlist_url("https://music.youtube.com/playlist?list=OLAK5uy_x"));
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=abc&list=PLabc"));
+        assert!(!is_playlist_url("https://youtu.be/abc"));
+    }
+
+    #[test]
+    fn numbers_duplicate_playlist_names() {
+        let existing = vec![
+            Playlist { name: "Mix".into(), ids: vec![] },
+            Playlist { name: "Mix (2)".into(), ids: vec![] },
+        ];
+        assert_eq!(unique_playlist_name(&existing, "Mix"), "Mix (3)");
+        assert_eq!(unique_playlist_name(&existing, "Other"), "Other");
+        assert_eq!(unique_playlist_name(&existing, "  "), "Playlist");
+    }
 }
 
 /// A rounded surface that groups related controls in a panel.
