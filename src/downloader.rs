@@ -15,6 +15,10 @@ use std::process::{Output, Stdio};
 use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
+
+/// How many times a download is tried when YouTube refuses it.
+const MAX_ATTEMPTS: u32 = 3;
 
 pub enum Event {
     Progress {
@@ -40,6 +44,11 @@ pub enum Event {
         job: u64,
         message: String,
     },
+    /// A short message for the user, such as the result of updating yt-dlp.
+    Notice {
+        text: String,
+        error: bool,
+    },
 }
 
 type Report<'a> = &'a (dyn Fn(Option<f32>, String) + Sync);
@@ -51,12 +60,25 @@ pub fn spawn(job: u64, url: String, audio_only: bool, tx: Sender<Event>, ctx: eg
             let _ = tx.send(Event::Progress { job, percent, text });
             ctx.request_repaint();
         };
-        let event = match run(&url, audio_only, &report) {
-            Ok(track) => Event::Finished { job, track },
-            Err(err) => Event::Failed {
-                job,
-                message: format!("{err:#}"),
-            },
+        let event = {
+            let mut attempt = 1;
+            loop {
+                match run(&url, audio_only, &report) {
+                    Ok(track) => break Event::Finished { job, track },
+                    Err(err) => {
+                        let message = format!("{err:#}");
+                        if attempt < MAX_ATTEMPTS && is_refused(&message) {
+                            // YouTube refused the request; back off and try again.
+                            let wait = 10 * u64::from(attempt);
+                            report(None, format!("YouTube refused, retrying in {wait}s ({attempt}/{MAX_ATTEMPTS})"));
+                            thread::sleep(Duration::from_secs(wait));
+                            attempt += 1;
+                        } else {
+                            break Event::Failed { job, message };
+                        }
+                    }
+                }
+            }
         };
         let _ = tx.send(event);
         ctx.request_repaint();
@@ -89,6 +111,13 @@ fn run(url: &str, audio_only: bool, report: Report) -> Result<Track> {
         "--newline".into(),
         "--no-warnings".into(),
         "--no-colors".into(),
+        // Pace requests and retry pieces, so a long playlist looks less like a bot.
+        "--sleep-requests".into(),
+        "1".into(),
+        "--retries".into(),
+        "5".into(),
+        "--fragment-retries".into(),
+        "5".into(),
         "--write-thumbnail".into(),
         "--convert-thumbnails".into(),
         "jpg".into(),
@@ -140,6 +169,36 @@ fn run(url: &str, audio_only: bool, report: Report) -> Result<Track> {
         added_at: now_secs(),
         settings: TrackSettings::default(),
     })
+}
+
+/// True when YouTube refused the request (rate limit or forbidden), which a retry can fix.
+fn is_refused(message: &str) -> bool {
+    message.contains("403") || message.contains("429") || message.contains("Too Many Requests")
+}
+
+/// Runs `yt-dlp -U` in the background and reports the result as a notice.
+pub fn spawn_update(tx: Sender<Event>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let event = match crate::tools::command("yt-dlp").arg("-U").output() {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .chain(String::from_utf8_lossy(&output.stderr).lines().collect::<Vec<_>>())
+                    .filter(|l| !l.trim().is_empty())
+                    .last()
+                    .unwrap_or("yt-dlp update finished")
+                    .trim()
+                    .to_string();
+                Event::Notice { text, error: !output.status.success() }
+            }
+            Err(err) => Event::Notice {
+                text: format!("Could not run yt-dlp: {err}"),
+                error: true,
+            },
+        };
+        let _ = tx.send(event);
+        ctx.request_repaint();
+    });
 }
 
 /// Reads a playlist in the background; nothing is downloaded here.
@@ -410,6 +469,13 @@ fn ensure_success(output: &Output, context: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_refusals() {
+        assert!(is_refused("unable to download video data: HTTP Error 403: Forbidden"));
+        assert!(is_refused("HTTP Error 429: Too Many Requests"));
+        assert!(!is_refused("Video unavailable"));
+    }
 
     #[test]
     fn parses_yt_dlp_progress_lines() {

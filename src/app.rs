@@ -175,6 +175,8 @@ enum Action {
     OpenSource(String),
     Reveal(PathBuf),
     ExportBackup,
+    UpdateYtDlp,
+    RetryFailed(String),
 }
 
 pub struct App {
@@ -197,6 +199,7 @@ pub struct App {
     help_open: bool,
     show_remaining: bool,
     sidebar_open: bool,
+    pending_update: bool,
     list_key: u64,
     list_anim: Instant,
     track_anim: Instant,
@@ -249,6 +252,7 @@ impl App {
             help_open: false,
             show_remaining: false,
             sidebar_open: true,
+            pending_update: false,
             list_key: 0,
             list_anim: Instant::now(),
             track_anim: Instant::now() - Duration::from_secs(10),
@@ -784,6 +788,10 @@ impl App {
 
     /// Starts queued downloads, keeping at most MAX_PARALLEL running at once.
     fn pump_queue(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.pending_update) {
+            downloader::spawn_update(self.dl_tx.clone(), ctx.clone());
+            self.toast("Updating yt-dlp...".into(), false);
+        }
         for d in self.downloads.iter_mut() {
             if d.started || d.done || d.error.is_some() {
                 continue;
@@ -867,6 +875,7 @@ impl App {
                     self.view = View::Playlist(playlist_name.clone());
                     self.toast(format!("Playlist \"{playlist_name}\": {total} tracks, {queued} to download"), false);
                 }
+                DlEvent::Notice { text, error } => self.toast(text, error),
                 DlEvent::PlaylistFailed { job, message } => {
                     if let Some(d) = self.downloads.iter_mut().find(|d| d.job == job) {
                         d.error = Some(message.clone());
@@ -1173,6 +1182,26 @@ impl App {
                 }
             }
             Action::ExportBackup => self.export_backup(),
+            Action::UpdateYtDlp => self.pending_update = true,
+            Action::RetryFailed(name) => {
+                for d in self.downloads.iter_mut() {
+                    let Some((playlist, track_id)) = d.playlist.clone() else { continue };
+                    if playlist != name || d.error.is_none() {
+                        continue;
+                    }
+                    d.error = None;
+                    d.started = false;
+                    d.done = false;
+                    d.percent = None;
+                    d.status = "Queued".into();
+                    if let Some(p) = self.lib.playlists.iter_mut().find(|p| p.name == name) {
+                        if !p.ids.contains(&track_id) {
+                            p.ids.push(track_id);
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
         }
     }
 
@@ -1506,6 +1535,25 @@ impl App {
                             }
                         });
                     });
+                    // One summary per playlist; single items show individually.
+                    let mut groups: Vec<(String, usize, usize, usize)> = Vec::new();
+                    for d in &self.downloads {
+                        if let Some((name, _)) = &d.playlist {
+                            match groups.iter_mut().find(|g| &g.0 == name) {
+                                Some(g) => {
+                                    g.1 += 1;
+                                    g.2 += usize::from(d.done);
+                                    g.3 += usize::from(d.error.is_some());
+                                }
+                                None => groups.push((
+                                    name.clone(),
+                                    1,
+                                    usize::from(d.done),
+                                    usize::from(d.error.is_some()),
+                                )),
+                            }
+                        }
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("downloads")
                         .max_height((ui.available_height() - 40.0).max(60.0))
@@ -1513,13 +1561,34 @@ impl App {
                             if self.downloads.is_empty() {
                                 ui.label(RichText::new("No downloads yet.").color(pal.muted));
                             }
+                            for (name, total, done, failed) in &groups {
+                                ui.label(RichText::new(name).strong().color(pal.text));
+                                ui.add(
+                                    egui::ProgressBar::new(*done as f32 / (*total).max(1) as f32)
+                                        .text(format!("{done} of {total} done, {failed} failed")),
+                                );
+                                if *failed > 0 && ui.small_button("Retry failed").clicked() {
+                                    actions.push(Action::RetryFailed(name.clone()));
+                                }
+                                ui.add_space(8.0);
+                            }
                             for d in &self.downloads {
+                                if d.listing && d.done {
+                                    continue;
+                                }
+                                let shown_alone = match &d.playlist {
+                                    None => true,
+                                    Some(_) => d.error.is_some() || (d.started && !d.done),
+                                };
+                                if !shown_alone {
+                                    continue;
+                                }
                                 let shown = if d.label.is_empty() { &d.url } else { &d.label };
                                 ui.label(RichText::new(short(shown, 42)).small().color(pal.muted));
                                 if let Some(err) = &d.error {
                                     ui.label(RichText::new(err.as_str()).color(DANGER));
                                 } else if d.done {
-                                                ui.label(RichText::new(d.status.as_str()).color(pal.accent));
+                                    ui.label(RichText::new(d.status.as_str()).color(pal.accent));
                                 } else {
                                     ui.add(
                                         egui::ProgressBar::new(d.percent.unwrap_or(0.0) / 100.0)
@@ -1535,6 +1604,9 @@ impl App {
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     if ui.small_button("Export library backup").clicked() {
                         actions.push(Action::ExportBackup);
+                    }
+                    if ui.small_button("Update yt-dlp").clicked() {
+                        actions.push(Action::UpdateYtDlp);
                     }
                     ui.label(
                         RichText::new(format!("Data folder: {}", library::data_dir().display()))
